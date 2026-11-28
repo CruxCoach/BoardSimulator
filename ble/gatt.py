@@ -15,7 +15,9 @@ reads through ``GetManagedObjects``:
 
 # NOTE: no `from __future__ import annotations` here — dbus_fast reads
 # the D-Bus signatures from live method annotations at decoration time.
+import contextvars
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -43,6 +45,11 @@ class CharacteristicSpec:
     flags: tuple[str, ...]
     receives_writes: bool = False
     initial_value: bytes = b""
+    # Pacing a controller expects between writes (Kilter-built box: the
+    # Kilter app's 100 ms); 0 = no check. See :class:`WriteGuard`.
+    min_write_gap_ms: int = 0
+    # Drop a write that arrives sooner, like a parser that cannot keep up.
+    drop_unpaced: bool = False
 
 
 @dataclass(frozen=True)
@@ -73,6 +80,120 @@ class GattUpdate:
 
     notification: bytes | None = None
     read_value: bytes | None = None
+    # Characteristic to notify; None = the profile's first notify-capable one.
+    notify_uuid: str | None = None
+
+
+class WriteGuard:
+    """Checks the writes one characteristic receives against its controller.
+
+    - A write without response ("command") to a characteristic without the
+      write-without-response flag is reported once per central: Android
+      delivers it, iOS drops it on the sending side, so an app that relies
+      on it lights nothing on iOS.
+    - With ``min_gap_ms`` set, a write arriving sooner than that after the
+      previous accepted one of the same burst is reported, or dropped when
+      ``drop_unpaced`` is set (the box is still busy with the last chunk).
+      BLE connection intervals jitter arrivals, so 75 % of the gap counts.
+    """
+
+    BURST_MS = 1000.0
+    TOLERANCE = 0.75
+
+    def __init__(self, flags, min_gap_ms: int = 0, drop_unpaced: bool = False,
+                 clock: Callable[[], float] = time.monotonic):
+        self.accepts_commands = "write-without-response" in flags
+        self.min_gap_ms = min_gap_ms
+        self.drop_unpaced = drop_unpaced
+        self._clock = clock
+        self._last_accepted: dict[str | None, float] = {}
+        self._warned_burst: set[str | None] = set()
+        self._warned_commands: set[str | None] = set()
+        self.unpaced = 0
+        self.dropped = 0
+
+    def accept(self, length: int, write_type: str | None, peer: str | None) -> bool:
+        who = peer or "a central"
+        if (write_type == "command" and not self.accepts_commands
+                and peer not in self._warned_commands):
+            self._warned_commands.add(peer)
+            logger.warning(
+                "%s writes without response to a write-only characteristic; "
+                "iOS drops such writes, the Kilter app always writes with response",
+                who)
+        if self.min_gap_ms <= 0:
+            return True
+        now = self._clock()
+        last = self._last_accepted.get(peer)
+        gap_ms = None if last is None else (now - last) * 1000.0
+        if gap_ms is None or gap_ms >= self.BURST_MS:
+            self._warned_burst.discard(peer)
+        elif gap_ms < self.min_gap_ms * self.TOLERANCE:
+            self.unpaced += 1
+            if self.drop_unpaced:
+                self.dropped += 1
+                logger.warning(
+                    "dropped a %d-byte write %.0f ms after the previous one "
+                    "(strict pacing, %d ms expected)", length, gap_ms, self.min_gap_ms)
+                return False
+            if peer not in self._warned_burst:
+                self._warned_burst.add(peer)
+                logger.warning(
+                    "%s sends chunks %.0f ms apart; this controller expects %d ms "
+                    "(the Kilter app's pacing)", who, gap_ms, self.min_gap_ms)
+        self._last_accepted[peer] = now
+        return True
+
+
+def _option(options, key: str):
+    raw = options.get(key)
+    return getattr(raw, "value", raw)
+
+
+@dataclass(frozen=True)
+class WriteInfo:
+    """What BlueZ tells about one GATT write besides its bytes.
+
+    ``write_type`` is ``request`` (with response), ``command`` (without
+    response) or ``reliable`` (prepared/long write); ``mtu`` is the exchanged
+    ATT MTU (BlueZ 5.62+), ``peer`` the D-Bus device path. Each is ``None``
+    when BlueZ does not send it.
+    """
+
+    write_type: str | None = None
+    mtu: int | None = None
+    offset: int = 0
+    peer: str | None = None
+
+    @property
+    def address(self) -> str | None:
+        """``AA:BB:CC:DD:EE:FF`` from a ``…/dev_AA_BB_…`` device path."""
+        if not self.peer:
+            return None
+        tail = self.peer.rsplit("/", 1)[-1]
+        return tail[4:].replace("_", ":") if tail.startswith("dev_") else tail
+
+
+# Set around the write callback, so a session can read the write's context
+# without changing the on_data(bytes) signature every family shares.
+CURRENT_WRITE: contextvars.ContextVar[WriteInfo | None] = contextvars.ContextVar(
+    "boardsim_current_write", default=None)
+
+
+def current_write() -> WriteInfo | None:
+    """Context of the GATT write being handled right now, if any."""
+    return CURRENT_WRITE.get()
+
+
+def _write_info(options, peer: str | None) -> WriteInfo:
+    mtu = _option(options, "mtu")
+    offset = _option(options, "offset")
+    write_type = _option(options, "type")
+    return WriteInfo(
+        write_type=str(write_type) if write_type else None,
+        mtu=int(mtu) if mtu else None,
+        offset=int(offset) if offset else 0,
+        peer=peer)
 
 
 # ---------------------------------------------------------------------------
@@ -83,8 +204,10 @@ class GattCharacteristic(ServiceInterface):
     """A single GATT characteristic exposed over D-Bus."""
 
     def __init__(self, index: int, uuid: str, flags: list[str],
-                 service_path: str, initial_value: bytes = b""):
+                 service_path: str, initial_value: bytes = b"",
+                 min_write_gap_ms: int = 0, drop_unpaced: bool = False):
         self.path = f"{service_path}/char{index}"
+        self.write_guard = WriteGuard(flags, min_write_gap_ms, drop_unpaced)
         self._uuid = uuid
         self._flags = flags
         self._service_path = service_path
@@ -116,31 +239,46 @@ class GattCharacteristic(ServiceInterface):
 
     @method()
     def ReadValue(self, options: "a{sv}") -> "ay":  # type: ignore  # noqa: N802
+        device = _option(options, "device")
+        peer = str(device) if device else None
         if self.read_callback:
-            device_option = options.get("device")
-            device = getattr(device_option, "value", device_option)
-            return bytearray(self.read_callback(str(device) if device else None))
-        return self._value
+            value = bytes(self.read_callback(peer))
+        else:
+            value = bytes(self._value)
+        offset = _option(options, "offset") or 0
+        logger.info("GATT read of %s by %s (offset %s, mtu %s): %d B %s",
+                    self._uuid, WriteInfo(peer=peer).address or "a central",
+                    offset, _option(options, "mtu") or "?", len(value),
+                    value[:32].hex() or "(empty)")
+        return bytearray(value)
 
     @method()
     def WriteValue(self, value: "ay", options: "a{sv}") -> None:  # type: ignore  # noqa: N802
+        device = _option(options, "device")
+        peer = str(device) if device else None
+        if not self.write_guard.accept(len(value), _option(options, "type"), peer):
+            return
         self._value = bytearray(value)
         if self.write_callback:
-            device_option = options.get("device")
-            device = getattr(device_option, "value", device_option)
-            self.write_callback(bytes(value), str(device) if device else None)
+            token = CURRENT_WRITE.set(_write_info(options, peer))
+            try:
+                self.write_callback(bytes(value), peer)
+            finally:
+                CURRENT_WRITE.reset(token)
 
     @method()
     def StartNotify(self) -> None:  # type: ignore  # noqa: N802
         self._notifying = True
         self.emit_properties_changed({"Notifying": True})
-        logger.debug("StartNotify on %s", self.path)
+        logger.info("GATT subscribe (StartNotify) on %s %s", self._uuid,
+                    self.path)
 
     @method()
     def StopNotify(self) -> None:  # type: ignore  # noqa: N802
         self._notifying = False
         self.emit_properties_changed({"Notifying": False})
-        logger.debug("StopNotify on %s", self.path)
+        logger.info("GATT unsubscribe (StopNotify) on %s %s", self._uuid,
+                    self.path)
 
     def notify(self, value: bytes) -> None:
         """Update the characteristic and emit a BlueZ notification."""
@@ -249,7 +387,10 @@ class GattApplication(ServiceInterface):
             if update.read_value is not None:
                 self.set_first_read_value(update.read_value)
             if update.notification is not None:
-                self.notify_first(update.notification)
+                if update.notify_uuid:
+                    self.notify(update.notify_uuid, update.notification)
+                else:
+                    self.notify_first(update.notification)
             return
         value = bytes(update)
         if len(value) > 1 and not value[1] & 0x80:
@@ -270,7 +411,8 @@ def build_application(profile: GattProfile,
         for char_index, char_spec in enumerate(svc_spec.characteristics):
             char = GattCharacteristic(
                 char_index, char_spec.uuid, list(char_spec.flags), service.path,
-                char_spec.initial_value)
+                char_spec.initial_value, char_spec.min_write_gap_ms,
+                char_spec.drop_unpaced)
             if char_spec.receives_writes:
                 char.write_callback = on_data
             service.characteristics.append(char)
@@ -301,6 +443,9 @@ def merge_profiles(profiles: list[GattProfile]) -> GattProfile:
                                          or char.receives_writes),
                         initial_value=(previous.initial_value
                                        or char.initial_value),
+                        min_write_gap_ms=max(previous.min_write_gap_ms,
+                                             char.min_write_gap_ms),
+                        drop_unpaced=previous.drop_unpaced or char.drop_unpaced,
                     )
     return GattProfile(
         description=" + ".join(dict.fromkeys(p.description for p in profiles)),
