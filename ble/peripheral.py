@@ -44,6 +44,9 @@ from ble.adapter import (
     normalize_adapter,
 )
 from ble.advertising import disable_extended_adv, set_extended_adv_data
+from ble.connection_mode import (MULTI, SINGLE, CentralOrder, describe,
+                                 keeps_advertising, takeover_victims,
+                                 validate_mode)
 from ble.gatt import GattProfile, GattUpdate, build_application
 
 logger = logging.getLogger(__name__)
@@ -51,6 +54,10 @@ logger = logging.getLogger(__name__)
 # BlueZ D-Bus constants
 BLUEZ_SERVICE = "org.bluez"
 GATT_MANAGER_IFACE = "org.bluez.GattManager1"
+DEVICE_IFACE = "org.bluez.Device1"
+# Device1.Disconnect replies once the link is down; a phone that stops
+# answering is only declared gone after its supervision timeout.
+DISCONNECT_TIMEOUT_S = 30.0
 # Path of the DEFAULT adapter — kept for callers that predate --adapter.
 # Anything adapter-aware derives its path with ble.adapter.adapter_path().
 ADAPTER_PATH = adapter_path(DEFAULT_ADAPTER)
@@ -60,33 +67,77 @@ class BlueZUnavailableError(RuntimeError):
     """BlueZ or a Bluetooth adapter is missing — live BLE cannot work."""
 
 
-def should_advertise(link_count: int, multi_connect: bool) -> bool:
+def should_advertise(link_count: int, keep_advertising: bool) -> bool:
     """Whether the board should be advertising right now.
 
     A peripheral is connectable only WHILE it advertises, so this single
-    predicate is what separates the two controller characters the simulator
-    can play:
+    predicate is what separates the controller characters the simulator
+    can play (``keep_advertising`` comes from
+    :func:`ble.connection_mode.keeps_advertising`):
 
-    * ``multi_connect`` — advertise regardless of who is already connected,
-      the way a controller with free slots does;
-    * exclusive — go quiet as soon as a central is on, which is what real
-      Aurora hardware does and what CruxRelay exists for.
+    * ``multi`` and ``takeover`` keep advertising regardless of who is
+      already connected — for more clients, or for the next phone that
+      takes the board over;
+    * exclusive (``single``) goes quiet as soon as a central is on, which
+      is what real Aurora hardware does and what CruxRelay exists for.
     """
-    return multi_connect or link_count == 0
+    return keep_advertising or link_count == 0
 
 
-def readvertise_delay(link_count: int, multi_connect: bool,
+def readvertise_delay(link_count: int, keep_advertising: bool,
                       configured_s: float) -> float:
     """Extra silence before advertising again after the last central left.
 
     Real Aurora boxes often take more than 4 s to re-advertise after a link
     ends (Boardsesh #3609). Apps that grab the first board they see then
     connect to a neighbouring wall; ``--readvertise-delay`` reproduces that.
-    Multi-connect boards never stop advertising, so they never wait.
+    Boards that keep advertising (multi, takeover) never stop, so they
+    never wait.
     """
-    if multi_connect or link_count != 0:
+    if keep_advertising or link_count != 0:
         return 0.0
     return max(0.0, configured_s)
+
+
+def device_address(path: str | None) -> str:
+    """``AA:BB:…`` from a ``…/dev_AA_BB_…`` D-Bus device path (for logs)."""
+    if not path:
+        return "?"
+    tail = path.rsplit("/", 1)[-1]
+    return tail.removeprefix("dev_").replace("_", ":")
+
+
+async def disconnect_device(bus, adapter: str, path: str,
+                            timeout_s: float = DISCONNECT_TIMEOUT_S) -> bool:
+    """Ask BlueZ to drop one central: ``org.bluez.Device1.Disconnect``.
+
+    BlueZ (possibly after its ~2 s disconnect timer) terminates the LE link
+    through the kernel's management interface, which sends HCI Disconnect
+    with reason 0x13 (Remote User Terminated) — what the phone sees; the
+    local Disconnection Complete reads 0x16 (Terminated by Local Host).
+    BlueZ replies once the link is down. Returns whether the central is
+    gone; a failure is logged.
+    """
+    address = device_address(path)
+    try:
+        reply = await asyncio.wait_for(bus.call(Message(
+            destination=BLUEZ_SERVICE, path=path,
+            interface=DEVICE_IFACE, member="Disconnect")), timeout_s)
+    except Exception as exc:
+        logger.warning("[%s] TAKEOVER: could not drop %s (%s) — it stays "
+                       "connected", adapter, address, str(exc) or type(exc).__name__)
+        return False
+    if reply is not None and reply.message_type == MessageType.ERROR:
+        if reply.error_name == "org.bluez.Error.NotConnected":
+            logger.info("[%s] TAKEOVER: %s had already left", adapter, address)
+            return True
+        logger.warning("[%s] TAKEOVER: could not drop %s (%s %s) — it stays "
+                       "connected", adapter, address, reply.error_name,
+                       reply.body)
+        return False
+    logger.info("[%s] TAKEOVER: %s disconnected (Device1.Disconnect)",
+                adapter, address)
+    return True
 
 
 async def _async_preflight(adapter: str = DEFAULT_ADAPTER) -> None:
@@ -160,7 +211,10 @@ class BLEPeripheral:
                  multi_connect: bool = False,
                  adapter: str = DEFAULT_ADAPTER,
                  readvertise_delay_s: float = 0.0,
-                 att_log: bool = False) -> None:
+                 att_log: bool = False,
+                 connection_mode: str | None = None,
+                 on_central_dropped: Callable[[str], None] | None = None,
+                 ) -> None:
         # Validate here rather than in the thread: a typo'd adapter is a
         # startup error, not a mysterious dead peripheral 50 ms later.
         self._adapter = normalize_adapter(adapter)
@@ -194,10 +248,19 @@ class BLEPeripheral:
         # advertising sequences on the same set.
         self._link_lock = asyncio.Lock()
         self._adv_lock = asyncio.Lock()
-        # Which controller character to play — see should_advertise(). Real
+        # Which controller character to play — see ble.connection_mode. Real
         # Aurora hardware is exclusive, so that is the default; multi is for
-        # testing the app against a board that takes several clients.
-        self._multi_connect = multi_connect
+        # testing the app against a board that takes several clients, and
+        # takeover is the Shiny Wall's newest-phone-wins. ``multi_connect``
+        # is the older boolean spelling of single/multi.
+        self._mode = validate_mode(
+            connection_mode or (MULTI if multi_connect else SINGLE))
+        # Takeover bookkeeping: arrival order of the connected centrals (D-Bus
+        # paths) and the ones already asked to disconnect, so a poll landing
+        # before BlueZ reports them gone does not ask twice.
+        self._centrals = CentralOrder()
+        self._dropping: set[str] = set()
+        self._on_central_dropped = on_central_dropped
         self._readvertise_delay_s = readvertise_delay_s
         # Set once _serve() knows them, so a runtime mode change can act.
         self._adv_context: tuple | None = None
@@ -217,27 +280,65 @@ class BLEPeripheral:
 
     @property
     def multi_connect(self) -> bool:
-        return self._multi_connect
+        return self._mode == MULTI
+
+    @property
+    def connection_mode(self) -> str:
+        return self._mode
 
     def set_multi_connect(self, enabled: bool) -> None:
+        """Older boolean spelling of :meth:`set_connection_mode`."""
+        self.set_connection_mode(MULTI if enabled else SINGLE)
+
+    def set_connection_mode(self, mode: str) -> None:
         """Switch the connection character while running.
 
-        Takes effect immediately: turning it off silences a board that is
-        already connected (nobody else gets in), turning it on brings the
-        advertisement back for the next client.
+        Takes effect immediately: ``single`` silences a board that is
+        already connected (nobody else gets in, nobody is evicted),
+        ``multi``/``takeover`` bring the advertisement back for the next
+        client, and ``takeover`` drops all but the newest central at once.
         """
-        if enabled == self._multi_connect:
+        mode = validate_mode(mode)
+        if mode == self._mode:
             return
-        self._multi_connect = enabled
-        logger.info("Connection mode → %s", "multi" if enabled else "single")
+        self._mode = mode
+        logger.info("Connection mode → %s", describe(mode))
         loop, ctx = self._loop, self._adv_context
         if loop is None or ctx is None:
             return
         asyncio.run_coroutine_threadsafe(self._apply_advertising_mode(*ctx), loop)
 
+    def _enforce_takeover(self) -> list[asyncio.Task]:
+        """Takeover: drop every central but the newest (no-op otherwise).
+
+        Each drop runs as its own task so a slow Device1.Disconnect never
+        stalls the link poll; the dropped central's Connected=False signal
+        then triggers the usual recount. Returns the tasks (for tests).
+        """
+        victims = [path for path in takeover_victims(self._centrals.order,
+                                                     self._mode)
+                   if path not in self._dropping]
+        if not victims or self._bus is None:
+            return []
+        newest = device_address(self._centrals.newest)
+        tasks = []
+        for path in victims:
+            self._dropping.add(path)
+            logger.info("[%s] TAKEOVER: %s connected, dropping %s",
+                        self._adapter, newest, device_address(path))
+            tasks.append(asyncio.ensure_future(self._drop_central(path)))
+        return tasks
+
+    async def _drop_central(self, path: str) -> bool:
+        dropped = await disconnect_device(self._bus, self._adapter, path)
+        if dropped and self._on_central_dropped is not None:
+            self._on_central_dropped(path)
+        return dropped
+
     async def _apply_advertising_mode(self, adapter_props, uuid: str,
                                       name: str) -> None:
-        if should_advertise(self._link_count, self._multi_connect):
+        self._enforce_takeover()
+        if should_advertise(self._link_count, keeps_advertising(self._mode)):
             await self._restart_advertising(adapter_props, uuid, name,
                                             reason="mode change")
         else:
@@ -296,6 +397,14 @@ class BLEPeripheral:
                 and ifaces["org.bluez.Device1"]["Connected"].value
             }
             self._log_addresses(connected)
+            # Arrival order for takeover: BlueZ only reports the set, so the
+            # order is what successive counts observed. A dropped central is
+            # forgotten only once a count no longer lists it (the recount its
+            # Connected=False signal triggers) — never on the Disconnect
+            # reply, which a count already in flight could contradict and
+            # so re-add the dropped phone as the newest.
+            self._centrals.update(connected)
+            self._dropping &= connected
             return len(connected)
         except Exception as exc:
             logger.debug("D-Bus connection count failed: %s", exc)
@@ -476,9 +585,9 @@ class BLEPeripheral:
 
         logger.info("[%s] Advertising UUID: %s", self._adapter,
                     uuid or "(none)")
-        logger.info("Connection mode: %s",
-                    "multi" if self._multi_connect else "single (exclusive)")
-        # Lets set_multi_connect() act on a running peripheral.
+        logger.info("[%s] Connection mode: %s", self._adapter,
+                    describe(self._mode))
+        # Lets set_connection_mode() act on a running peripheral.
         self._adv_context = (adapter_props, uuid, board_name)
         logger.info("[%s] BLE peripheral ready — waiting for connections",
                     self._adapter)
@@ -524,24 +633,30 @@ class BLEPeripheral:
                 changed = effective != self._link_count
                 self._link_count = effective
                 _reconcile_link(self._connected or self._hci_link, source)
+                # Takeover: the newcomer stays, everyone before it goes. The
+                # board never stands without a central, so no disconnect
+                # callback fires (LEDs stay; the session only forgets the
+                # dropped central's partial data via on_central_dropped).
+                self._enforce_takeover()
                 if not changed:
                     return
                 logger.info("[%s] %d central(s) connected (%s)",
                             self._adapter, effective, source)
                 # A connection ends the advertisement that carried it (a legacy
                 # ADV_IND is consumed by the CONNECT_IND), and a peripheral can
-                # only be connected to WHILE it advertises. So in multi mode
-                # EVERY change puts it back up — otherwise the board goes
-                # silent after the first central and no second one can join,
-                # however many slots the controller has free. In exclusive
-                # mode only the last disconnect does, which is what real Aurora
-                # hardware looks like from the outside.
-                if should_advertise(effective, self._multi_connect):
+                # only be connected to WHILE it advertises. So in multi and
+                # takeover mode EVERY change puts it back up — otherwise the
+                # board goes silent after the first central and no second
+                # one can join (or take over), however many slots the
+                # controller has free. In exclusive mode only the last
+                # disconnect does, which is what real Aurora hardware looks
+                # like from the outside.
+                keep = keeps_advertising(self._mode)
+                if should_advertise(effective, keep):
                     asyncio.ensure_future(self._restart_advertising(
                         adapter_props, uuid, board_name, reason=source,
                         delay_s=readvertise_delay(
-                            effective, self._multi_connect,
-                            self._readvertise_delay_s)))
+                            effective, keep, self._readvertise_delay_s)))
 
         def _on_properties_changed(msg: Message) -> None:
             if msg.message_type != MessageType.SIGNAL:

@@ -25,9 +25,13 @@ from ble.adapter import (DEFAULT_ADAPTER, adapter_path, device_path_prefix,
 from ble.advertising import (configure_hardware_adv_set,
                              read_supported_adv_sets, remove_adv_set,
                              set_adv_sets_enabled, static_random_address)
+from ble.connection_mode import (MULTI, SINGLE, CentralOrder, describe,
+                                 keeps_advertising, takeover_victims,
+                                 validate_mode)
 from ble.gatt import GattProfile, GattUpdate, build_application, merge_profiles
 from ble.hci_monitor import AdvertisingConnection, Disconnection, HciMonitor
-from ble.peripheral import BLUEZ_SERVICE, GATT_MANAGER_IFACE, readvertise_delay
+from ble.peripheral import (BLUEZ_SERVICE, GATT_MANAGER_IFACE, device_address,
+                            disconnect_device, readvertise_delay)
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +46,8 @@ class VirtualBoard:
     on_data: Callable[[bytes], list[GattUpdate | bytes] | bytes | None]
     on_connect: Callable[[], None] | None = None
     on_disconnect: Callable[[], None] | None = None
+    # Takeover dropped this central (D-Bus path) for a newer one.
+    on_central_dropped: Callable[[str], None] | None = None
     address: bytes = field(init=False)
 
     def __post_init__(self) -> None:
@@ -67,7 +73,8 @@ class MultiplexedBLEPeripheral:
                  adapter: str = DEFAULT_ADAPTER,
                  readvertise_delay_s: float = 0.0,
                  clock: Callable[[], float] = time.monotonic,
-                 att_log: bool = False) -> None:
+                 att_log: bool = False,
+                 connection_mode: str | None = None) -> None:
         if len(boards) != 2:
             raise ValueError("the multiplexed peripheral requires exactly two boards")
         if boards[0].address == boards[1].address:
@@ -79,7 +86,14 @@ class MultiplexedBLEPeripheral:
         self._adapter_path = adapter_path(self._adapter)
         self._device_prefix = device_path_prefix(self._adapter)
         self._on_fatal = on_fatal
-        self._multi_connect = multi_connect
+        # One mode for both boards (see ble.connection_mode); multi_connect
+        # is the older boolean spelling of single/multi.
+        self._mode = validate_mode(
+            connection_mode or (MULTI if multi_connect else SINGLE))
+        # Takeover, per board: arrival order of its centrals, and the ones
+        # already asked to disconnect.
+        self._order = [CentralOrder(), CentralOrder()]
+        self._dropping: set[str] = set()
         self._running = False
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -141,11 +155,19 @@ class MultiplexedBLEPeripheral:
         """Snapshot used by diagnostics and hardware-independent tests."""
         return dict(self._assignments)
 
+    @property
+    def connection_mode(self) -> str:
+        return self._mode
+
     def set_multi_connect(self, enabled: bool) -> None:
-        self._multi_connect = enabled
+        """Older boolean spelling of :meth:`set_connection_mode`."""
+        self.set_connection_mode(MULTI if enabled else SINGLE)
+
+    def set_connection_mode(self, mode: str) -> None:
+        """Applied on the next poll: advertising, and takeover's drops."""
+        self._mode = validate_mode(mode)
         self._sync_needed = True
-        logger.info("Virtual-board connection mode → %s",
-                    "multi" if enabled else "single")
+        logger.info("Virtual-board connection mode → %s", describe(self._mode))
 
     def start(self) -> None:
         if self._running:
@@ -277,10 +299,12 @@ class MultiplexedBLEPeripheral:
         previous = self._assignments.get(device)
         if previous is not None and previous != slot:
             self._connected[previous].discard(device)
+            self._order[previous].discard(device)
         self._assignments[device] = slot
         if device not in self._connected[slot]:
             was_empty = not self._connected[slot]
             self._connected[slot].add(device)
+            self._order[slot].add(device)
             if was_empty and self._boards[slot].on_connect:
                 self._boards[slot].on_connect()
         if previous != slot:
@@ -351,15 +375,51 @@ class MultiplexedBLEPeripheral:
             self._connected[slot].difference_update(gone)
             for device in gone:
                 self._assignments.pop(device, None)
+                self._order[slot].discard(device)
+                self._dropping.discard(device)
             if not self._connected[slot]:
                 self._quiet_until[slot] = self._clock() + readvertise_delay(
-                    0, self._multi_connect, self._readvertise_delay_s)
+                    0, keeps_advertising(self._mode),
+                    self._readvertise_delay_s)
                 if self._boards[slot].on_disconnect:
                     self._boards[slot].on_disconnect()
             self._sync_needed = True
+        self._enforce_takeover()
+
+    def _enforce_takeover(self) -> list[asyncio.Task]:
+        """Takeover: on each board, drop every central but its newest.
+
+        Per board, never across them: a phone on board 2 does not take over
+        board 1. Each drop runs as its own task so the 0.25 s poll keeps
+        going; returns the tasks (for tests).
+        """
+        tasks = []
+        if self._bus is None:
+            return tasks
+        for slot in range(2):
+            order = self._order[slot]
+            for device in takeover_victims(order.order, self._mode):
+                if device in self._dropping:
+                    continue
+                self._dropping.add(device)
+                logger.info("[%s] TAKEOVER: %s connected to board %d '%s', "
+                            "dropping %s", self._adapter,
+                            device_address(order.newest), slot + 1,
+                            self._boards[slot].ble_name,
+                            device_address(device))
+                tasks.append(asyncio.ensure_future(
+                    self._drop_central(slot, device)))
+        return tasks
+
+    async def _drop_central(self, slot: int, device: str) -> bool:
+        dropped = await disconnect_device(self._bus, self._adapter, device)
+        callback = self._boards[slot].on_central_dropped
+        if dropped and callback is not None:
+            callback(device)
+        return dropped
 
     def _desired_enabled(self, slot: int) -> bool:
-        if self._multi_connect:
+        if keeps_advertising(self._mode):
             return True
         if self._clock() < self._quiet_until[slot]:
             return False
@@ -468,6 +528,8 @@ class MultiplexedBLEPeripheral:
             self._enabled = [True, True]
             logger.info("[%s] Both virtual boards are advertising simultaneously",
                         self._adapter)
+            logger.info("[%s] Connection mode: %s", self._adapter,
+                        describe(self._mode))
 
             while self._running:
                 await asyncio.sleep(self.POLL_SECONDS)

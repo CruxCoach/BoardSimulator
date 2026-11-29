@@ -230,6 +230,23 @@ class ShinyWallSession(Session):
 
     disconnect = connection_lost
 
+    def central_dropped(self, peer: str) -> None:
+        """Takeover: forget the dropped phone's partial message, keep the LEDs.
+
+        The wall is never without a central here, so --shiny-on-disconnect
+        (which acts when the last central leaves) does not apply: the holds
+        stay lit until the new phone sends its own route, the way the
+        official app's "If another device is already connected, it will be
+        disconnected" reads.
+        """
+        link = self._links.pop(peer, None)
+        if link is not None:
+            for event in link.decoder.reset():
+                self._log_event(event)
+        logger.info("Takeover: dropped %s, %d hold(s) stay lit",
+                    WriteInfo(peer=peer).address or peer,
+                    len(self.state.get_holds()))
+
     def create_renderer(self, headless: bool = True):
         from render.shinywall_headless import ShinyWallHeadlessRenderer
         renderer = ShinyWallHeadlessRenderer(self.geometry)
@@ -237,14 +254,14 @@ class ShinyWallSession(Session):
         return renderer
 
     def create_panel(self, parent, selection, on_switch,
-                     multi_connect=False, on_connections=None,
+                     connection_mode="single", on_connections=None,
                      instance_count=1, on_instances=None,
                      board_height=None):
         from render.shinywall_gui import ShinyWallGUI
         panel = ShinyWallGUI(
             parent, self.geometry, self.ble_name,
             selection=selection, on_switch=on_switch,
-            multi_connect=multi_connect, on_connections=on_connections,
+            connection_mode=connection_mode, on_connections=on_connections,
             instance_count=instance_count, on_instances=on_instances,
             board_height=board_height)
         self.state.register_callback(panel.update_holds)

@@ -24,6 +24,7 @@ mobile code and distinguishes implementation from physical validation.
 | Exclusive, one board | Stops advertising on connection; resumes on disconnect | Implemented with real connection callbacks and retained advertising set | **Partial**: stop at first ATT access; no generic peripheral disconnect callback; manual resume required |
 | Exclusive, two disjoint boards | Per-advertiser connection assignment | **Partial/experimental**: exclusive advertising pauses on connection while assignment is unresolved; unused endpoints resume after another board receives ATT access | **Partial/experimental**: assignment at ATT access, manual resume |
 | Multi-connect | Advertising stays enabled; baseline has one decoder per board | Separate mode; per-controller streaming buffers, shared board state | Separate mode; per-central streaming buffers, shared board state |
+| Takeover (newest central wins; Shiny Wall default via `--connections auto`) | Advertising stays enabled; a newcomer triggers `Device1.Disconnect` of the previous central; fake-bus unit tests only, **not hardware-tested** | **Not implemented**: no Takeover option; Shiny Wall runs Exclusive or Multi-connect like every board | **Not implemented and not implementable** with public CoreBluetooth peripheral APIs |
 | Independent fragment streams | Baseline callback lacks peer argument to session | Interleaving/reset/roster tests pass | Same shared tests pass |
 | Foreground lifecycle | Persistent root / explicit shutdown | Background stops endpoints | Background stops managers |
 | Installability | Existing Linux runtime | Debug APK builds; updated version device tests **pending** | Unsigned builds; physical install **blocked by signing** |
@@ -70,6 +71,40 @@ phone acting as a **central**, not the requested peripheral role. Subscribing or
 unsubscribing is not proof of connection establishment/termination. The iOS
 exclusive implementation therefore documents and exposes a manual resume after
 the controller disconnects instead of inventing a disconnect event.
+
+## Takeover mode is Linux-only
+
+The official Shiny Wall app 1.1.7 says "If another device is already
+connected, it will be disconnected" before it connects, and the phone that
+loses the wall shows "You've been disconnected from the wall". Linux plays
+that controller with `--connections takeover` (the default for the Shiny
+Wall through `auto`): it keeps advertising while connected and asks BlueZ to
+disconnect the previous central when another one connects. The mobile apps
+do not offer this mode, and their Shiny Wall therefore does **not** behave
+like the real controller when a second phone connects:
+
+- **Exclusive** stops advertising, so the second phone cannot find the wall
+  at all (the real wall stays reachable).
+- **Multi-connect** keeps advertising and accepts the second phone, but keeps
+  the first one connected too (the real wall drops it).
+
+What would be needed:
+
+- **Android.** `BluetoothGattServer.cancelConnection(device)` exists, and the
+  app already calls it to refuse a second controller in Exclusive mode. A
+  takeover would call it on the previous controller instead, keep
+  advertising, and add a third value to the `connections` message (today a
+  `multi` boolean in `mobile/shared/app.js`, `MainActivity.java`,
+  `Peripheral.java`, `AdvertisingPolicy.java`). That is not done: whether
+  `cancelConnection` really terminates a link the phone did not initiate is
+  device- and version-dependent and was never observed on hardware (the
+  same unknown applies to the existing Exclusive refusal), and no device
+  test is allowed at the moment. Without that evidence a Takeover option
+  would claim behaviour nobody has seen.
+- **iOS.** `CBPeripheralManager` has no call that disconnects a central, and
+  no connection or disconnection callback (see above). A peripheral app can
+  only stop answering or stop advertising. Takeover cannot be built on the
+  public API; the closest substitute is Multi-connect.
 
 ## Implemented disjoint-service experiment
 

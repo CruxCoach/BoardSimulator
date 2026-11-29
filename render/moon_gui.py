@@ -108,8 +108,8 @@ class MoonBoardGUI:
         variant: MoonVariant,
         selection: Selection | None = None,
         on_switch: Callable[[Selection], None] | None = None,
-        multi_connect: bool = False,
-        on_connections: Callable[[bool], None] | None = None,
+        connection_mode: str = "single",
+        on_connections: Callable[[str], None] | None = None,
         instance_count: int = 1,
         on_instances: Callable[[int], None] | None = None,
         board_height: int | None = None,
@@ -166,7 +166,7 @@ class MoonBoardGUI:
         # Live board switcher — the controller rebuilds this panel + BLE on a pick.
         if selection is not None and on_switch is not None:
             BoardBar(parent, selection, on_switch,
-                     multi_connect=multi_connect,
+                     connection_mode=connection_mode,
                      on_connections=on_connections,
                      instance_count=instance_count,
                      on_instances=on_instances).pack(

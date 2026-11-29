@@ -18,6 +18,7 @@ from tkinter import ttk
 from typing import Callable
 
 import selection as sel
+from ble import connection_mode as modes
 from selection import Selection
 
 logger = logging.getLogger(__name__)
@@ -27,9 +28,10 @@ LABEL_FG = "#9aa0aa"
 LABEL_FONT = ("Helvetica", 9)
 
 
-CONNECTION_SINGLE = "single"
-CONNECTION_MULTI = "multi"
-CONNECTION_CHOICES = (CONNECTION_SINGLE, CONNECTION_MULTI)
+CONNECTION_SINGLE = modes.SINGLE
+CONNECTION_MULTI = modes.MULTI
+CONNECTION_TAKEOVER = modes.TAKEOVER
+CONNECTION_CHOICES = modes.MODES
 INSTANCE_CHOICES = ("1 board", "2 boards")
 
 
@@ -45,8 +47,8 @@ class BoardBar:
 
     def __init__(self, parent: tk.Misc, current: Selection,
                  on_switch: Callable[[Selection], None],
-                 multi_connect: bool = False,
-                 on_connections: Callable[[bool], None] | None = None,
+                 connection_mode: str = CONNECTION_SINGLE,
+                 on_connections: Callable[[str], None] | None = None,
                  instance_count: int = 1,
                  on_instances: Callable[[int], None] | None = None) -> None:
         self._current = current
@@ -100,15 +102,17 @@ class BoardBar:
 
         # Connection character. Unlike the three above this changes nothing
         # about the board — it only decides whether the controller keeps
-        # advertising while a client is on, so it is applied live instead of
-        # rebuilding the panel. "single" is what real Aurora hardware does
-        # and the mode CruxRelay is meant for.
+        # advertising while a client is on and whether a newcomer drops the
+        # previous central, so it is applied live instead of rebuilding the
+        # panel. "single" is what real Aurora hardware does and the mode
+        # CruxRelay is meant for; "takeover" is the Shiny Wall's (see
+        # ble.connection_mode).
         self._connections_var = None
         if self._on_connections is not None:
             self._connections_var = self._add_combo(
                 self._mode_row, "Connections", list(CONNECTION_CHOICES),
-                CONNECTION_MULTI if multi_connect else CONNECTION_SINGLE,
-                self._on_connections_pick, width=8)
+                modes.validate_mode(connection_mode),
+                self._on_connections_pick, width=9)
 
     def pack(self, **kwargs) -> "BoardBar":
         self._frame.pack(**kwargs)
@@ -137,7 +141,7 @@ class BoardBar:
     def _on_connections_pick(self, _event=None) -> None:
         if self._on_connections is None or self._connections_var is None:
             return
-        self._on_connections(self._connections_var.get() == CONNECTION_MULTI)
+        self._on_connections(self._connections_var.get())
 
     def _on_instances_pick(self, _event=None) -> None:
         if self._on_instances is None or self._instances_var is None:
