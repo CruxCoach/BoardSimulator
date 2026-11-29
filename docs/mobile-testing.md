@@ -89,11 +89,12 @@ node mobile/tests/conformance.cjs
 node mobile/tests/controllers.cjs
 ```
 
-94 reference traces cover all 52 selections, Aurora APIs 2/3, board-local palettes,
+102 reference traces cover all 57 selections, Aurora APIs 2/3, board-local palettes,
 multipart messages, bad checksums, clear, MoonBoard auxiliary LED semantics,
-Quantum 2.0.14 and 1.44 commands, CRC failures, multi-chunk routes, multiple users,
-route removal/swipe, reconnect, editor layers, JSON and state/notify payloads.
-376 replays vary write fragmentation (1, 7, 20, 512 bytes). This is independent
+Quantum 2.0.14, 2.6.5 (hold types `65`–`67`, `46`, seconds flag) and 1.44 commands,
+CRC failures, multi-chunk routes, multiple users, route removal/swipe, reconnect,
+hold-type layers, JSON and state/notify payloads.
+408 replays vary write fragmentation (1, 7, 20, 512 bytes). This is independent
 Python-vs-JavaScript conformance, not proof of official-app interoperability.
 `controllers.cjs` and `ui.cjs` also cover the Kilter-built LED box (below).
 

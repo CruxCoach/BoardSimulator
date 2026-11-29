@@ -462,18 +462,30 @@ the holds) are decoded as well.
 
 ### Quantum Board
 
-eWalls 2.0.14 scans `QB_<12 hex>` / `QBB_<12 hex>` names, prefers the
+eWalls 2.0.14 and 2.6.5 scan `QB_<12 hex>` / `QBB_<12 hex>` names, prefer the
 Bluetooth-base `ffe0` service (`fff0` is its legacy
-fallback), writes to `fff2`, subscribes to `fff1`, reads state from `fff4` and
-probes the 41-byte board identity at `fff5`. The simulator exposes that current
+fallback), write to `fff2`, subscribe to `fff1`, read state from `fff4` and
+probe the 41-byte board identity at `fff5`. The simulator exposes that current
 shape and a model-specific identity record.
 
-Current frames start with device address `01`, then command and payload, and end
-with a big-endian CRC-16/MODBUS word. UUIDs are exactly 16 raw bytes. The
-simulator implements the 2.0.14 commands (`41`–`45`, `47`, `64`), arbitrary
-GATT fragmentation and 92-diode chunks. Removed commands, 1.44's little-endian
-CRC/ASCII IDs and JSON remain isolated in the explicit legacy decoder. Errors
-never mutate the board; reconnect clears only a partial frame.
+Current (2.x) frames start with device address `01`, then command and payload,
+and end with a big-endian CRC-16/MODBUS word. UUIDs are exactly 16 raw bytes.
+The simulator implements the 2.x commands `41`–`47` and `64`–`67` (2.6.5 brought
+back `46` and the hold types `65` start, `66` step, `67` finish), arbitrary GATT
+fragmentation, 92-diode chunks for every diode list and 2.6.5's seconds flag
+(bit `0x80` of byte 39: the duration counts seconds). `48`, 1.44's
+little-endian CRC/ASCII IDs and JSON remain in the explicit legacy decoder; a
+frame that fits both dialects is read by the CRC that verifies, 2.x first.
+Errors never mutate the board; reconnect clears only a partial frame.
+
+Hold types colour their diodes over the route below them: 2.6.5 plays a route
+alone on the board as `44` in its colour, then `65` (start, green) and `67`
+(finish, red). Each diode shows its last paint. Hold types clear with `45`,
+with a route paint over them (including `44` in black, eWalls' turn-off) and
+with the route they were painted on (`42`, `43`, the user's next route); a
+route of another player leaves them alone. They get no `fff1` notification
+(the app has no handler for them) and `fff4` stays the player roster. Rules,
+evidence and assumptions are in the guide linked below.
 
 Successful writes update the simulated route roster. The simulator publishes a
 parser-compatible event through `fff1` and keeps the authoritative `0x47`
@@ -484,10 +496,12 @@ suppressed because BlueZ cannot address it to only one central; this prevents
 cross-board roster leaks while preserving each board's readable state. Fault
 profiles emit Modbus exceptions without mutating LEDs.
 
-These behaviours model the statically recovered eWalls 2.0.14 app contract.
-There is no physical Quantum hardware capture in the repository, so exact
-firmware responses and timing are deliberately not claimed. The evidence and
-remaining boundaries are documented in [the Quantum E2E guide](docs/quantum-e2e.md).
+These behaviours model the statically recovered eWalls 2.0.14/2.6.5 app
+contract and a capture of eWalls 2.6.5 on a phone against the simulator
+(29 Nov 2026). There is no physical Quantum hardware capture in the repository,
+so exact firmware responses, timing and hold-type clearing are deliberately
+not claimed. The evidence and remaining boundaries are documented in
+[the Quantum E2E guide](docs/quantum-e2e.md).
 
 ### Shiny Wall
 
