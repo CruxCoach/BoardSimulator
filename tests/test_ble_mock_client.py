@@ -103,11 +103,11 @@ def build_chunks(board_key: str, kilter_built: bool = False) -> list[bytes]:
 
 def shiny_sample_route(hold_count: int) -> dict[int, int]:
     """Two starts, two hands, a foot and a top spread over the wall."""
-    from protocols.shinywall import CODE_FOOT, CODE_HAND, CODE_START, CODE_TOP
+    from protocols.shinywall import ROLE_FOOT, ROLE_HAND, ROLE_START, ROLE_TOP
 
-    return {0: CODE_START, 1: CODE_START, hold_count // 4: CODE_HAND,
-            hold_count // 2: CODE_HAND, hold_count // 8: CODE_FOOT,
-            hold_count - 11: CODE_TOP}
+    return {0: ROLE_START, 1: ROLE_START, hold_count // 4: ROLE_HAND,
+            hold_count // 2: ROLE_HAND, hold_count // 8: ROLE_FOOT,
+            hold_count - 11: ROLE_TOP}
 
 
 def shiny_name_matches(name: str, wanted: str | None) -> bool:

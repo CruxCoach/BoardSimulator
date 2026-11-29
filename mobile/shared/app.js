@@ -31,7 +31,7 @@ function cascade(level) {
   if(level!=='size') options('size',layouts.map(x=>[String(x.size),x.sizeName]),String(layouts[0].defaultSize));
   selected=layouts.find(x=>String(x.size)===$('size').value)||layouts[0];
   for(const id of ['apiLabel','serialLabel','controllerLabel','strictLabel'])$(id).hidden=selected.family!=='aurora';
-  for(const id of ['shinyNameLabel','shinyUuidLabel','shinyStrictLabel','shinyAckLabel'])$(id).hidden=selected.family!=='shinywall';
+  for(const id of ['shinyNameLabel','shinyUuidLabel','shinyStrictLabel','shinyLegacyLabel','shinyAckLabel'])$(id).hidden=selected.family!=='shinywall';
   if(selected.family==='shinywall')$('shinyName').value=selected.name;
   $('size').disabled=selected.size===null;
   showController();
@@ -49,11 +49,11 @@ function cascade(level) {
 for(const id of ['board','layout','size']) $(id).onchange=()=>{const restart=active;cascade(id);if(restart)start();};
 $('api').onchange=()=>{if(active)start();};
 $('serial').onchange=()=>{if(active)start();};
-for(const id of ['shinyName','shinyUuid','shinyStrict','shinyAck'])$(id).onchange=()=>{showController();if(active)start();};
+for(const id of ['shinyName','shinyUuid','shinyStrict','shinyLegacy','shinyAck'])$(id).onchange=()=>{showController();if(active)start();};
 function controller() { return selected.family==='aurora'?$('controller').value:'aurora'; }
 function currentProfile() {
   if(selected.family==='shinywall') return shinyProfile(selected,{name:$('shinyName').value.trim()||undefined,
-    advertiseUuid:$('shinyUuid').checked,strict:$('shinyStrict').checked,ack:$('shinyAck').checked});
+    advertiseUuid:$('shinyUuid').checked,strict:$('shinyStrict').checked,legacy:$('shinyLegacy').checked,ack:$('shinyAck').checked});
   return controllerProfile(selected,controller(),$('serial').value,Number($('api').value));
 }
 function showController() {
@@ -102,6 +102,7 @@ function start() {
   session=new BoardSession(profile.shiny?Object.assign({},selected,{shiny:profile.shiny}):selected,
     profile.api||Number($('api').value),emit,log);
   guard=new WriteGuard(receivingFlags(profile),profile.minWriteGapMs||0,$('strict').checked,log);
+  if(profile.shiny)log('Shiny Wall code scheme '+profile.shiny.scheme+' ('+BoardProtocols.shinyCodes(profile.shiny.scheme)+')');
   delete profile.points;delete profile.roles;delete profile.addresses;
   $('identity').textContent=profile.name+' · '+(profile.advertised||'no service UUID advertised');
   setActive(true); native('start',{profile,multi:$('connections').value==='multi'});

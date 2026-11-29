@@ -7,10 +7,11 @@ and the event kinds must not depend on how an app splits a message.
 
 import pytest
 
-from protocols.shinywall import (CODE_FOOT, CODE_HAND, CODE_START, CODE_TOP,
-                                 CODES_ACCEPT, LENGTH_STRICT, ShinyWallOptions,
-                                 ShinyWallProtocol, chunks, encode_vector,
-                                 route_writes, state_vector, summarize)
+from protocols.shinywall import (CODES_ACCEPT, LENGTH_STRICT, ROLE_FOOT,
+                                 ROLE_HAND, ROLE_START, ROLE_TOP, UNKNOWN_BASE,
+                                 ShinyWallOptions, ShinyWallProtocol, chunks,
+                                 encode_vector, route_writes, state_vector,
+                                 summarize)
 
 CHUNK_SIZES = (1, 7, 20, 512)
 HOLDS = 311
@@ -31,8 +32,8 @@ def route(holds: dict[int, int], hold_count: int = HOLDS) -> bytes:
     return encode_vector(state_vector(holds, hold_count))
 
 
-ROUTE = {0: CODE_START, 1: CODE_START, 40: CODE_HAND, 77: CODE_HAND,
-         150: CODE_FOOT, 300: CODE_TOP}
+ROUTE = {0: ROLE_START, 1: ROLE_START, 40: ROLE_HAND, 77: ROLE_HAND,
+         150: ROLE_FOOT, 300: ROLE_TOP}
 
 
 @pytest.mark.parametrize("size", CHUNK_SIZES)
@@ -43,9 +44,9 @@ class TestStreams:
         assert kinds == ["clear", "state"]
 
     def test_vector_replaces_the_whole_wall(self, size) -> None:
-        stream = route({5: CODE_HAND}) + route({6: CODE_TOP})
+        stream = route({5: ROLE_HAND}) + route({6: ROLE_TOP})
         states, _, _ = replay(stream, size)
-        assert states == [{5: CODE_HAND}, {6: CODE_TOP}]
+        assert states == [{5: ROLE_HAND}, {6: ROLE_TOP}]
 
     def test_garbage_before_between_and_after_messages(self, size) -> None:
         stream = b"\r\n " + route(ROUTE) + b"\x00\xff" + b"-" + b" \t"
@@ -56,27 +57,27 @@ class TestStreams:
 
     def test_dash_inside_a_vector_aborts_then_clears(self, size) -> None:
         full = route(ROUTE)
-        stream = full[:100] + b"-" + route({3: CODE_FOOT})
+        stream = full[:100] + b"-" + route({3: ROLE_FOOT})
         states, kinds, events = replay(stream, size)
-        assert states == [{}, {3: CODE_FOOT}]
+        assert states == [{}, {3: ROLE_FOOT}]
         assert kinds == ["abort", "clear", "state"]
         assert "inside a state vector" in events[0].detail
 
     def test_short_vector_lenient_applies_and_warns(self, size) -> None:
-        states, kinds, events = replay(b"+204.", size)
-        assert states == [{0: CODE_START, 2: CODE_HAND}]
+        states, kinds, events = replay(b"+102.", size)
+        assert states == [{0: ROLE_START, 2: ROLE_HAND}]
         assert kinds == ["length", "state"]
         assert "3 codes" in events[0].detail and "311 holds" in events[0].detail
 
     def test_long_vector_lenient_reports_lit_tail(self, size) -> None:
-        codes = state_vector(ROUTE, HOLDS) + [0, CODE_TOP, 0]
+        codes = state_vector(ROUTE, HOLDS) + state_vector({1: ROLE_TOP}, 3)
         states, kinds, events = replay(encode_vector(codes), size)
         assert states == [ROUTE]
         assert kinds == ["length", "state"]
         assert events[0].indices == (312,)
 
     def test_wrong_length_strict_rejects_and_keeps_state(self, size) -> None:
-        stream = route(ROUTE) + encode_vector([CODE_TOP] * 475)
+        stream = route(ROUTE) + encode_vector([4] * 475)   # 475 tops
         states, kinds, _ = replay(stream, size, length_mode=LENGTH_STRICT)
         assert states == [ROUTE]
         assert kinds == ["state", "length", "reject"]
@@ -107,7 +108,9 @@ class TestStreams:
         assert kinds == ["unknown-code", "state"]
         assert events[0].indices == (10, 11)
         accepted, _, _ = replay(stream, size, codes_mode=CODES_ACCEPT)
-        assert accepted == [{**ROUTE, 10: 5, 11: 9}]
+        assert accepted == [{**ROUTE, 10: UNKNOWN_BASE + 5,
+                             11: UNKNOWN_BASE + 9}]
+        assert "for the official scheme (0 off, 1 start" in events[0].detail
 
     def test_foot_and_disco_are_logged_and_a_broken_change_is_ignored(self, size) -> None:
         stream = b"f3." + b"*12/4." + b"*@." + route(ROUTE)
@@ -120,7 +123,7 @@ class TestStreams:
         stream = route(ROUTE) + b"*25/310/4123." + b"*05/0123."
         states, kinds, events = replay(stream, size)
         assert kinds == ["state", "game", "game"]
-        after = {**ROUTE, 5: CODE_HAND, 10: CODE_FOOT, 123: CODE_TOP}
+        after = {**ROUTE, 5: ROLE_HAND, 10: ROLE_FOOT, 123: ROLE_TOP}
         assert states[1] == after
         final = dict(after)
         final.pop(5)
@@ -138,19 +141,19 @@ class TestStreams:
         states, kinds, events = replay(stream, size)
         assert kinds == ["state", "hold", "hold", "hold", "hold"]
         after = dict(ROUTE)
-        after[123] = CODE_START
+        after[123] = ROLE_START
         assert states[1] == after
         del after[40]
         assert states[2] == after
-        after[5] = CODE_TOP
+        after[5] = ROLE_TOP
         assert states[3] == after
-        after[1] = CODE_HAND             # a start becomes a hand
+        after[1] = ROLE_HAND             # a start becomes a hand
         assert states[4] == after
         assert events[1].indices == (123,) and events[2].indices == ()
 
     def test_single_hold_without_route_starts_from_dark(self, size) -> None:
         states, kinds, _ = replay(b"-*3007.", size)
-        assert states == [{}, {7: CODE_FOOT}]
+        assert states == [{}, {7: ROLE_FOOT}]
         assert kinds == ["clear", "hold"]
 
     def test_bad_single_hold_commands_change_nothing(self, size) -> None:
@@ -223,10 +226,10 @@ class TestTransport:
 
     def test_current_wall_comes_from_the_provider(self) -> None:
         states: list = []
-        shared = {9: CODE_TOP}
+        shared = {9: ROLE_TOP}
         decoder = ShinyWallProtocol(HOLDS, states.append, current=lambda: shared)
         decoder.feed(b"*15.")
-        assert states == [{9: CODE_TOP, 5: CODE_START}]
+        assert states == [{9: ROLE_TOP, 5: ROLE_START}]
 
     def test_messages_counter(self) -> None:
         decoder = ShinyWallProtocol(HOLDS, lambda _s: None)
@@ -237,13 +240,21 @@ class TestTransport:
 class TestEncoder:
     def test_hold_format(self) -> None:
         from protocols.shinywall import encode_hold
-        assert encode_hold(123, CODE_START) == b"*1123."
+        assert encode_hold(123, ROLE_START) == b"*1123."
         assert encode_hold(7, 0) == b"*07."
 
     def test_vector_format(self) -> None:
         assert encode_vector([0, 2, 4, 6, 8]) == b"+02468."
         with pytest.raises(ValueError):
             encode_vector([10])
+
+    def test_state_vector_writes_roles_in_the_scheme(self) -> None:
+        holds = {0: ROLE_START, 1: ROLE_HAND, 2: ROLE_FOOT, 3: ROLE_TOP}
+        assert state_vector(holds, 5) == [1, 2, 3, 4, 0]
+        assert state_vector(holds, 5, "legacy") == [2, 4, 6, 8, 0]
+        assert state_vector({1: UNKNOWN_BASE + 7}, 2) == [0, 7]
+        with pytest.raises(ValueError, match="no official vector code"):
+            state_vector({0: 5}, 1)
 
     def test_st1_route_is_313_bytes(self) -> None:
         assert len(route(ROUTE)) == 313
@@ -261,7 +272,7 @@ class TestEncoder:
         assert b"".join(writes[1:]) == route(ROUTE)
 
     def test_summary_lists_roles_and_unknown(self) -> None:
-        text = summarize({**ROUTE, 9: 5})
+        text = summarize({**ROUTE, 9: UNKNOWN_BASE + 5})
         assert "start 2 [0, 1]" in text and "top 1 [300]" in text
         assert "unknown 1 [9=5]" in text
 
@@ -273,12 +284,14 @@ class TestOptions:
                                  "notify")
         assert options.service_uuid == "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
         assert not options.ack and options.notify_uuid is None
+        assert options.scheme == "official"
 
     @pytest.mark.parametrize("kwargs, message", [
         (dict(name="ShinyWall_STP_" + "x" * 16), "bytes"),
         (dict(hold_count=0), "--shiny-holds"),
         (dict(length_mode="exact"), "--shiny-length"),
         (dict(codes_mode="maybe"), "--shiny-codes"),
+        (dict(scheme="2468"), "--shiny-scheme"),
         (dict(mtu=10), "--shiny-mtu"),
         (dict(delay_ms=-1), "--shiny-delay"),
         (dict(on_disconnect="blink"), "--shiny-on-disconnect"),

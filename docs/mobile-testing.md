@@ -174,7 +174,10 @@ Board **Shiny Wall** and the layout, type the wall's stored controller name
 into **Advertised name** (the official app connects to the first device whose
 name contains it, `ShinyWall_` when none is stored), optionally untick
 **Advertise service UUID** or tick **Reply OK** (traverses), then Start BLE and
-keep the app in front. `adb logcat -s BoardSimUI BoardSimWire` shows every
+keep the app in front. State vectors are read with the official app's codes
+(1 start, 2 hand, 3 foot, 4 top; captured from app 1.1.7 on 28/29 Nov 2026).
+Tick **Legacy codes 2/4/6/8** to read them like `--shiny-scheme legacy`
+(CruxCoach 0.2.5 sends 2/4/6/8). The log names the scheme when BLE starts. `adb logcat -s BoardSimUI BoardSimWire` shows every
 write with its type and ASCII text, MTU changes and subscriptions. The checks
 and the log lines that show them are in the README section "Testing with the
 official Shiny Wall app".

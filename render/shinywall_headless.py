@@ -1,7 +1,8 @@
 """Headless Shiny Wall renderer: an ASCII grid of the lit holds.
 
 Rows are printed top-down; ``.`` is an unlit hold, ``S``/``H``/``F``/``T``
-start/hand/foot/top and ``?`` an accepted unknown code. Positions come from
+start/hand/foot/top (by decoded role, whatever the code scheme) and ``?`` an
+accepted unknown code. Positions come from
 :class:`shinywall_geometry.ShinyWallGeometry` (placeholder: index order).
 """
 
@@ -28,9 +29,9 @@ def render_holds_text(geometry: ShinyWallGeometry, holds: ShinyHoldMap) -> str:
                                               reverse=True))}
     grid = [[" "] * len(columns) for _ in rows]
     for hold in geometry.holds:
-        code = holds.get(hold.index)
+        role = holds.get(hold.index)
         grid[rows[hold.y]][columns[hold.x]] = (
-            "." if not code else ROLE_LETTERS.get(code, "?"))
+            "." if not role else ROLE_LETTERS.get(role, "?"))
     return "\n".join("".join(line).rstrip() for line in grid)
 
 

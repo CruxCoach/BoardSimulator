@@ -73,13 +73,14 @@ const wall=catalog.find(p=>p.id==='shinywall/st1/-');
 assert.equal(shinyProfile(wall).name,'ShinyWall_STP_0001');
 const custom=shinyProfile(wall,{name:'ShinyWall_STP_ABC123',advertiseUuid:false,ack:true});
 assert.equal(custom.name,'ShinyWall_STP_ABC123');assert.equal(custom.advertised,'');
-assert.deepEqual(custom.shiny,{length:'lenient',codes:'reject',ack:true});
+assert.deepEqual(custom.shiny,{length:'lenient',codes:'reject',scheme:'official',ack:true});
+assert.equal(shinyProfile(wall,{legacy:true}).shiny.scheme,'legacy');
 assert.equal(wall.advertised,'4fafc201-1fb5-459e-8fcc-c5c9c331914b','catalog entry must not change');
 assert.throws(()=>shinyProfile(wall,{name:'x'.repeat(30)}),/at most 29/);
 assert.equal(shinyProfile(moon,{name:'x'}).name,moon.name,'only the Shiny Wall takes a name');
 const shinyReports=[];let lit=[];
 const shinyBoard=new BoardSession(custom,3,h=>lit=h,m=>shinyReports.push(m));
-const vector=Array.from(Buffer.from('+2'+'0'.repeat(309)+'8.'));
+const vector=Array.from(Buffer.from('+1'+'0'.repeat(309)+'4.'));
 shinyBoard.feed('A',vector.slice(0,100));
 assert.deepEqual(shinyBoard.feed('B',[45]),[{notify:[79,75]}],'B clears and is acknowledged');
 assert.deepEqual(shinyBoard.feed('A',vector.slice(100)),[{notify:[79,75]}]);
@@ -89,8 +90,18 @@ assert.deepEqual(lit.map(h=>h[0]),[0,5,310],"B's route-editor hold lands on A's 
 shinyBoard.feed('A',vector.slice(0,10));shinyBoard.disconnect('A');
 assert.ok(shinyReports.some(r=>r.includes("ABORT link ended inside a state vector")));
 {const {ShinyWall}=require('../shared/protocols.js');let wall=[];
-  new ShinyWall(3,h=>wall=h,()=>{}).feed(Array.from(Buffer.from('+268.')));
-  assert.deepEqual(wall,[[0,34,221,68],[1,255,210,31],[2,255,59,59]]);}
+  // Official codes 1/3/4 = start/foot/top; colours follow the role.
+  new ShinyWall(3,h=>wall=h,()=>{}).feed(Array.from(Buffer.from('+134.')));
+  assert.deepEqual(wall,[[0,34,221,68],[1,255,210,31],[2,255,59,59]]);
+  // Legacy 2/6/8 is the same route and the same colours.
+  let legacy=[];new ShinyWall(3,h=>legacy=h,()=>{},{scheme:'legacy'}).feed(Array.from(Buffer.from('+268.')));
+  assert.deepEqual(legacy,wall);
+  // Under official, 6 and 8 are unknown codes (left off), 2 is a hand.
+  const officialReports=[];let misread=[];
+  new ShinyWall(3,h=>misread=h,m=>officialReports.push(m)).feed(Array.from(Buffer.from('+268.')));
+  assert.deepEqual(misread,[[0,58,140,255]]);
+  assert.ok(officialReports.some(r=>r.startsWith('UNKNOWN-CODE 2 unknown code(s) for the official scheme')&&r.endsWith('1=6, 2=8')));
+  assert.throws(()=>new ShinyWall(3,()=>{},()=>{},{scheme:'2468'}),/code scheme/);}
 console.log('Shiny Wall: exact name, optional UUID, OK acknowledgements and per-central vectors passed');
 console.log('Interleaved controllers: independent frame buffers, disconnect isolation, Quantum shared roster/layers and independent boards passed');
 console.log('Kilter-built box: bare name, API 2, write-only RX and write-guard pacing passed');
