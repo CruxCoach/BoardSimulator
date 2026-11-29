@@ -438,7 +438,7 @@ class TestAdvertisingIsPerRealm:
             lambda uuid, name, adapter: recorded.append(adapter) or True)
 
         ble = make_peripheral("hci1")
-        ble._multi_connect = True
+        ble._mode = "multi"
         ble._link_count = 1
         asyncio.run(ble._apply_advertising_mode(FakeProps(), "1234", "Board"))
 

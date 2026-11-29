@@ -46,6 +46,7 @@ BoardSimulator/
 │   └── shinywall_session.py # Shiny Wall session: write context, limits, logs
 ├── ble/
 │   ├── peripheral.py     # BlueZ D-Bus peripheral + preflight_check()
+│   ├── connection_mode.py # single/multi/takeover/auto rules (pure)
 │   ├── gatt.py           # GattProfile spec -> D-Bus GATT objects
 │   └── advertising.py    # Extended-Advertising HCI helpers
 ├── render/               # aurora_gui/aurora_headless/moon_gui/moon_headless
@@ -99,6 +100,24 @@ org.bluez, requires an org.bluez.Adapter1 at /org/bluez/hci0. Raises
 A fatal error inside the peripheral thread triggers shutdown via the
 on_fatal callback instead of leaving a dead thread behind a live GUI.
 --list and the whole test suite never touch this path.
+
+### Connection modes (`--connections`, ble/connection_mode.py)
+
+`single` (exclusive: no advertising while a central is on — real Aurora
+hardware, the CruxRelay case), `multi` (keeps advertising, serves several),
+`takeover` (keeps advertising; when another central connects the older one
+gets `Device1.Disconnect` and `TAKEOVER: <new> connected, dropping <old>` is
+logged — one central at a time, newest wins). `auto` (default) =
+`takeover` for `--board shinywall` (official app 1.1.7: "If another device
+is already connected, it will be disconnected"), `single` otherwise; the
+startup line `Connection mode: <mode> (<reason>)` says which. The pure
+rules (resolve, keeps_advertising, takeover_victims, CentralOrder) carry
+the unit tests; the BlueZ calls are faked in tests/test_takeover.py and
+untested on hardware. Arrival order comes only from successive D-Bus
+counts, and a dropped central is forgotten only when a count no longer
+lists it. A takeover is not a `connection_lost()` (the board never stands
+without a central): sessions get `central_dropped(peer)` instead, and the
+Shiny Wall keeps its LEDs. Mobile apps have no takeover (docs/mobile-parity.md).
 
 ### dbus_fast gotcha
 
@@ -197,7 +216,9 @@ Hold positions and counts come from `data/shinywall_geometry_v1.json`
 equal to it — a test checks); indices without a hold are not drawn and log
 `ABSENT` when lit. `*<r><id>.` (route editor: role 0 off, 1 start, 2 hand,
 3 foot, 4 top) changes the wall shared by all centrals; `*@.` (disco) and
-`*a/b/….` (games) are logged only.
+`*a/b/….` (games) are logged only. Connection mode defaults to `takeover`
+(see "Connection modes"); `--shiny-on-disconnect` only acts when the last
+central leaves, which a takeover never causes.
 
 ### Decoder details
 

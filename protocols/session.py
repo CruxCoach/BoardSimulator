@@ -171,12 +171,20 @@ class Session:
     def connection_lost(self) -> None:
         """Reset per-link transport state; controller state stays intact."""
 
+    def central_dropped(self, peer: str) -> None:
+        """A takeover dropped ``peer`` (D-Bus device path) for a newer central.
+
+        Not a ``connection_lost``: the board never stood without a central,
+        so LED state and the other centrals' transport stay as they are.
+        Sessions that keep per-central state forget the dropped one's.
+        """
+
     def create_renderer(self, headless: bool = True):
         """Build the headless renderer (stdout grid) and wire it to the state."""
         raise NotImplementedError
 
     def create_panel(self, parent, selection, on_switch,
-                     multi_connect=False, on_connections=None,
+                     connection_mode="single", on_connections=None,
                      instance_count=1, on_instances=None,
                      board_height=None):
         """Build the Tk GUI panel into ``parent`` and wire it to the state.
@@ -236,14 +244,14 @@ class AuroraSession(Session):
         return renderer
 
     def create_panel(self, parent, selection, on_switch,
-                     multi_connect=False, on_connections=None,
+                     connection_mode="single", on_connections=None,
                      instance_count=1, on_instances=None,
                      board_height=None):
         # Imported lazily so headless boxes without Tk still run.
         from render.aurora_gui import BoardGUI
         panel = BoardGUI(parent, self.geometry, self.ble_name, self.resolver,
                          selection=selection, on_switch=on_switch,
-                         multi_connect=multi_connect,
+                         connection_mode=connection_mode,
                          on_connections=on_connections,
                          instance_count=instance_count,
                          on_instances=on_instances,
@@ -295,14 +303,14 @@ class MoonSession(Session):
         return renderer
 
     def create_panel(self, parent, selection, on_switch,
-                     multi_connect=False, on_connections=None,
+                     connection_mode="single", on_connections=None,
                      instance_count=1, on_instances=None,
                      board_height=None):
         # Imported lazily so headless boxes without Tk still run.
         from render.moon_gui import MoonBoardGUI
         panel = MoonBoardGUI(parent, self.board, self.variant,
                              selection=selection, on_switch=on_switch,
-                             multi_connect=multi_connect,
+                             connection_mode=connection_mode,
                              on_connections=on_connections,
                              instance_count=instance_count,
                              on_instances=on_instances,
@@ -361,14 +369,14 @@ class QuantumSession(Session):
         return renderer
 
     def create_panel(self, parent, selection, on_switch,
-                     multi_connect=False, on_connections=None,
+                     connection_mode="single", on_connections=None,
                      instance_count=1, on_instances=None,
                      board_height=None):
         from render.quantum_gui import QuantumBoardGUI
         panel = QuantumBoardGUI(
             parent, self.geometry, self.ble_name,
             selection=selection, on_switch=on_switch,
-            multi_connect=multi_connect, on_connections=on_connections,
+            connection_mode=connection_mode, on_connections=on_connections,
             instance_count=instance_count, on_instances=on_instances,
             board_height=board_height)
         self.state.register_callback(panel.update_holds)

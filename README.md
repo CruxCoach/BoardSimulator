@@ -27,7 +27,7 @@ as an ASCII grid on stdout.
 
 | Platform | Implementation | Build/install status | Simultaneous boards |
 |---|---|---|---|
-| Linux | Python, BlueZ, Tk or headless | Existing runtime; 699 automated tests | Existing multi-adapter / two-instance modes |
+| Linux | Python, BlueZ, Tk or headless | Existing runtime; 776 automated tests | Existing multi-adapter / two-instance modes |
 | Android 9+ | Native Java GATT server/advertiser, offline WebView | Debug APK built/linted; Android 15 install, advertising and live RX checked | Two experimental disjoint GATT endpoints; overlapping profiles pending |
 | iOS 15+ | Native Swift CoreBluetooth, offline WKWebView | Unsigned device and simulator compilation in macOS CI; signing/device tests pending | Two experimental disjoint GATT endpoints; overlapping profiles pending |
 
@@ -64,7 +64,9 @@ shared UART profiles remain rejected because advertising-to-link routing is
 missing. See the [feature matrix, API evidence, probes and alternatives](docs/mobile-parity.md).
 Exclusive and multi-connect are separate controls. Android single-board exclusive
 stops advertising on connection; iOS can only stop on first ATT activity and
-requires manual resume after disconnect. Updated native modes await physical
+requires manual resume after disconnect. The Linux `takeover` mode (the Shiny
+Wall default, see below) is **not available on mobile**: the apps offer
+Exclusive and Multi-connect only, for every board. Updated native modes await physical
 testing; the attached Android device is currently off limits by user instruction.
 
 ## Monorepo layout
@@ -202,6 +204,7 @@ python main.py --list
 | `--serial` | `0001` | Serial number, suffix `#serial` in the BLE name — Aurora boards only |
 | `--controller` | `aurora` | LED box generation: `aurora` (classic, `Name#serial@apiLevel`, writes with and without response) or `kilter-built` (bare name, API 2, write-with-response only, chunks closer than 100 ms are reported) — Aurora boards only |
 | `--strict-pacing` | off | With `--controller kilter-built`: drop chunks that arrive sooner than 100 ms after the previous one |
+| `--connections` | `auto` | What the controller does with centrals: `single` stops advertising while one is on (real Aurora hardware); `multi` keeps advertising and serves several; `takeover` keeps advertising and drops the previous central when the next one connects — one at a time, the newest wins (the Shiny Wall, see below); `auto` is `takeover` for `--board shinywall` and `single` for every other board. The startup line `Connection mode: … (…)` names the effective mode and why. Switchable at runtime in the GUI |
 | `--readvertise-delay` | `0` | Seconds a board stays silent after its last central left (real Aurora boxes often take > 4 s) — exclusive connections only |
 | `--instances` | `1` | Simulate one or two virtual boards on the selected adapter |
 | `--second-board` | same as board 1 | Initial board for slot 2 |
@@ -281,8 +284,11 @@ The simulator programs two connectable hardware advertising sets with stable,
 different random BLE addresses. Both boards are visible at the same time.
 Linux HCI events identify which advertising set accepted each connection;
 incoming GATT writes are then routed permanently to the corresponding board
-decoder and GUI panel. In the default `single` connection mode, a connected
-slot is no longer advertised; the other slot remains available. The adapter
+decoder and GUI panel. In `single` connection mode (the default for every
+board but the Shiny Wall), a connected slot is no longer advertised; the
+other slot remains available. In `takeover` (the Shiny Wall default) both
+slots keep advertising and a newcomer drops the previous central of **its**
+slot only; the mode applies to both slots and `auto` follows board 1. The adapter
 is made non-pairable while this mode runs, matching the boards' unpaired GATT
 workflow and avoiding desktop pairing prompts.
 
@@ -315,8 +321,11 @@ desired.
 ### Switching boards at runtime
 
 Each GUI has a **board bar** at the top with dropdowns for **Board**,
-**Layout**, (for Aurora boards) **Size**, connection behavior, and
-**Simulation** (`1 board` / `2 boards`). A selection switches the
+**Layout**, (for Aurora boards) **Size**, **Connections** (`single` /
+`multi` / `takeover`, applied live without a rebuild), and
+**Simulation** (`1 board` / `2 boards`). With `--connections auto` the
+connection mode follows board 1 across switches (takeover on the Shiny
+Wall, single otherwise) until you pick one in the dropdown. A selection switches the
 simulated board live — the process keeps running, and the window and BLE
 peripheral are cleanly rebuilt for the new board (this also covers a
 switch between the Aurora ↔ MoonBoard protocol families, since the BLE
@@ -368,6 +377,7 @@ protocols/
 ble/
   adapter.py            Adapter name → D-Bus path, match rule, hcitool -i
   peripheral.py         BlueZ D-Bus peripheral + fail-fast preflight
+  connection_mode.py    single/multi/takeover/auto rules (pure, unit-tested)
   multiplex.py          Two simultaneous hardware identities on one controller
   hci_monitor.py        Advertising-handle → connection event mapping
   att_log.py            ATT/link log from the HCI monitor channel (--att-log)
@@ -533,6 +543,30 @@ disconnect. The last two have flags (`--shiny-length`,
 `--shiny-on-disconnect`), as do the MTU, a processing delay and the `OK`
 reply; buffering across writes and `-` aborting a partial message have none.
 
+**Connections: takeover (the Shiny Wall default).** The official app 1.1.7
+asks before it connects: "Do you want to connect to the wall? If another
+device is already connected, it will be disconnected." (also before
+launching a route, and in Spanish: "Si ya hay otro dispositivo conectado,
+va a ser desconectado"), and the phone that loses the wall shows "You've been
+disconnected from the wall" (strings in the app's `libapp.so`, 1.1.7). A
+second phone can only connect while the controller advertises, so the
+controller keeps advertising while connected, accepts the new central and
+drops the previous one: the newest connection wins. That is an inference
+from the app; no wall was available to observe it. `--connections auto`
+(the default) therefore runs a Shiny Wall in `takeover`: advertising stays
+on, and when a second central connects the simulator logs
+`[hci0] TAKEOVER: <new> connected, dropping <old>` and calls BlueZ
+`Device1.Disconnect` on the old central (the kernel sends HCI Disconnect
+with reason 0x13, Remote User Terminated, which is what that phone sees; the
+local ATT log reports the same link end as 0x16, Terminated by Local Host). The wall is never without a central,
+so `--shiny-on-disconnect` (which acts when the *last* central leaves) does
+not fire: the lit holds stay as they are until the new phone sends its own
+route (`Takeover: dropped <old>, N hold(s) stay lit`); only the dropped
+phone's unfinished message is discarded. `--connections single` or `multi`
+restore the other behaviours. A central that BlueZ reports without a
+`Device1` object (seen only through the `hcitool` fallback) is invisible to
+the takeover, as it is to the connection count.
+
 Hold counts (st1 311, st4 401, st2 476, st5 611, st0 249) come from the
 derived geometry table, as in CruxCoach; st2 and st0 are one row structure
 larger than the catalogue's highest hold number + 1 (475, 239). The official
@@ -665,6 +699,12 @@ adb logcat -s BoardSimUI BoardSimWire
    `HOLD *<r><id>. hold <id> -> <role>` (applied on the current wall). Disco
    mode and games: `DISCO …`, `GAME …` (contents worth noting).
 7. Disconnect: `LINK … disconnected (reason …)`, `Link ended: … stay lit`.
+8. Takeover: connect a second phone with the official app while the first is
+   on. Expected: `TAKEOVER: <second> connected, dropping <first>`, `TAKEOVER:
+   <first> disconnected (Device1.Disconnect)`, the ATT log's `LINK <first>
+   disconnected (… reason 0x16 Terminated by Local Host)`, and "You've been
+   disconnected from the wall" on the first phone. The lit holds stay until the second
+   phone sends its route. Not yet run against real phones.
 
 Any `GARBAGE`, `LEGACY`, `COMMAND`, `INVALID`, `UNKNOWN-CODE` or `ABORT`
 line is a finding: it names the bytes that did not fit the protocol. With a

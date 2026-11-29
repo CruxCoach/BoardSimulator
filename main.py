@@ -28,6 +28,8 @@ import threading
 
 import config
 from ble.adapter import DEFAULT_ADAPTER, InvalidAdapterError, normalize_adapter
+from ble.connection_mode import (AUTO, CLI_CHOICES, SINGLE,
+                                 resolve_connection_mode)
 from boards import (BOARDS, PROTOCOL_AURORA, PROTOCOL_MOONBOARD,
                     PROTOCOL_QUANTUM, PROTOCOL_SHINYWALL, board_for)
 from selection import Selection
@@ -85,7 +87,7 @@ def _adapter_arg(value: str) -> str:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
-def _parse_args() -> argparse.Namespace:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Software BLE simulator for CruxCoach boards: Aurora, "
                     "MoonBoard and Quantum protocol families.",
@@ -245,12 +247,17 @@ def _parse_args() -> argparse.Namespace:
              "can share this controller with --instances 2.",
     )
     parser.add_argument(
-        "--connections", default="single", choices=("single", "multi"),
-        help="How many centrals the emulated controller accepts at once. "
+        "--connections", default=AUTO, choices=CLI_CHOICES,
+        help="How the emulated controller treats centrals. "
              "'single' matches real Aurora hardware — it stops advertising "
              "while a client is on, which is what CruxRelay exists for. "
              "'multi' keeps advertising so several apps can connect. "
-             "Switchable at runtime in the GUI (default: %(default)s).",
+             "'takeover' keeps advertising, and the next central that "
+             "connects drops the previous one (one at a time, the newest "
+             "wins), like the Shiny Wall controller per the official app "
+             "1.1.7. 'auto' is takeover for --board shinywall and single "
+             "for every other board. Switchable at runtime in the GUI "
+             "(default: %(default)s).",
     )
     parser.add_argument(
         "--window-height", type=int, default=None, metavar="PX",
@@ -272,7 +279,7 @@ def _parse_args() -> argparse.Namespace:
         "--list", action="store_true",
         help="List all boards, layouts and sizes, then exit (no BLE).",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 SHINY_FLAGS = ("name", "service_uuid", "no_advertised_uuid", "shiny_holds",
@@ -384,7 +391,7 @@ def _next_serial(serial: str) -> str:
     return serial[:11] + "2"
 
 
-def _run_headless(session, multi_connect: bool,
+def _run_headless(session, connection_mode: str = SINGLE,
                   adapter: str = DEFAULT_ADAPTER,
                   readvertise_delay_s: float = 0.0,
                   att_log: bool | None = None) -> int:
@@ -418,7 +425,8 @@ def _run_headless(session, multi_connect: bool,
         on_disconnect=lambda: (session.connection_lost(),
                                renderer.update_status("Advertising...")),
         on_fatal=peripheral_failed,
-        multi_connect=multi_connect,
+        connection_mode=connection_mode,
+        on_central_dropped=session.central_dropped,
         adapter=adapter,
         readvertise_delay_s=readvertise_delay_s,
         att_log=_att_log_wanted(att_log, [session]),
@@ -436,7 +444,7 @@ def _run_headless(session, multi_connect: bool,
     return state["code"]
 
 
-def _run_headless_multi(sessions: list, multi_connect: bool,
+def _run_headless_multi(sessions: list, connection_mode: str = SINGLE,
                         adapter: str = DEFAULT_ADAPTER,
                         readvertise_delay_s: float = 0.0,
                         att_log: bool | None = None) -> int:
@@ -467,12 +475,13 @@ def _run_headless_multi(sessions: list, multi_connect: bool,
             on_connect=lambda r=renderer: r.update_status("Verbunden"),
             on_disconnect=lambda r=renderer, s=session: (
                 s.connection_lost(), r.update_status("Advertising...")),
+            on_central_dropped=session.central_dropped,
         )
         for index, (session, renderer) in enumerate(zip(sessions, renderers))
     ]
     ble = MultiplexedBLEPeripheral(
         boards, on_fatal=peripheral_failed,
-        multi_connect=multi_connect, adapter=adapter,
+        connection_mode=connection_mode, adapter=adapter,
         readvertise_delay_s=readvertise_delay_s,
         att_log=_att_log_wanted(att_log, sessions))
     signal.signal(signal.SIGINT, lambda *_: shutdown())
@@ -486,12 +495,13 @@ def _run_headless_multi(sessions: list, multi_connect: bool,
 
 
 def _run_gui(selection, second_selection, api_level, serial, second_serial,
-             multi_connect: bool, instance_count: int = 1,
+             connection_mode: str = SINGLE, instance_count: int = 1,
              adapter: str = DEFAULT_ADAPTER, window_height: int | None = None,
              fullscreen: bool = False, controller: str | None = None,
              strict_pacing: bool = False,
              readvertise_delay_s: float = 0.0, shiny=None,
-             att_log: bool | None = None) -> int:
+             att_log: bool | None = None,
+             connection_auto: bool = False) -> int:
     """GUI mode: ONE persistent Tk root; a board-bar pick tears down the
     current panel + BLE peripheral and rebuilds them for the new board.
 
@@ -505,6 +515,10 @@ def _run_gui(selection, second_selection, api_level, serial, second_serial,
     The adapter is fixed for the whole session: the board bar changes
     WHICH board this realm presents, never which controller it lives on,
     so a switch on hci1 never disturbs the board running on hci0.
+
+    ``connection_auto`` (--connections auto) lets the connection mode follow
+    board 1 on a switch — takeover for the Shiny Wall, single otherwise —
+    until a Connections pick in the GUI fixes it.
     """
     import tkinter as tk
 
@@ -532,7 +546,8 @@ def _run_gui(selection, second_selection, api_level, serial, second_serial,
     if fullscreen:
         set_fullscreen(True)
     state: dict = {
-        "ble": None, "fatal": False, "multi": multi_connect,
+        "ble": None, "fatal": False, "mode": connection_mode,
+        "mode_auto": connection_auto,
         "count": instance_count,
         "selections": [selection, second_selection],
     }
@@ -559,6 +574,11 @@ def _run_gui(selection, second_selection, api_level, serial, second_serial,
         logger.info("Switching board %d → %s / %s",
                     slot + 1, new_sel.board_key, new_sel.layout_key)
         state["selections"][slot] = new_sel
+        if slot == 0 and state["mode_auto"]:
+            mode, reason = resolve_connection_mode(AUTO, new_sel.board_key)
+            if mode != state["mode"]:
+                logger.info("Connection mode → %s (%s)", mode, reason)
+                state["mode"] = mode
         teardown()
         build()
 
@@ -570,12 +590,15 @@ def _run_gui(selection, second_selection, api_level, serial, second_serial,
         teardown()
         build()
 
-    def set_connections(multi: bool) -> None:
+    def set_connections(mode: str) -> None:
         # Live switch: the peripheral brings advertising up or takes it down
-        # itself, so neither the panel nor the BLE thread is rebuilt.
-        state["multi"] = multi
+        # (and, in takeover, drops all but the newest central) itself, so
+        # neither the panel nor the BLE thread is rebuilt. A pick is the
+        # user's choice, so a later board switch no longer re-applies auto.
+        state["mode"] = mode
+        state["mode_auto"] = False
         if state["ble"] is not None:
-            state["ble"].set_multi_connect(multi)
+            state["ble"].set_connection_mode(mode)
 
     def build() -> None:
         count = state["count"]
@@ -616,7 +639,7 @@ def _run_gui(selection, second_selection, api_level, serial, second_serial,
             panel = session.create_panel(
                 parent, state["selections"][slot],
                 lambda new_sel, index=slot: switch(index, new_sel),
-                state["multi"], set_connections,
+                state["mode"], set_connections,
                 instance_count=count, on_instances=set_instances,
                 board_height=window_height)
             panels.append(panel)
@@ -635,7 +658,8 @@ def _run_gui(selection, second_selection, api_level, serial, second_serial,
                 on_connect=lambda p=panel: p.update_status("Verbunden"),
                 on_disconnect=lambda p=panel, s=session: (
                     s.connection_lost(), p.update_status("Advertising...")),
-                on_fatal=fatal, multi_connect=state["multi"], adapter=adapter,
+                on_fatal=fatal, connection_mode=state["mode"],
+                on_central_dropped=session.central_dropped, adapter=adapter,
                 readvertise_delay_s=readvertise_delay_s, att_log=sniff)
         else:
             virtual_boards = [
@@ -645,12 +669,13 @@ def _run_gui(selection, second_selection, api_level, serial, second_serial,
                     on_connect=lambda p=panel: p.update_status("Verbunden"),
                     on_disconnect=lambda p=panel, s=session: (
                         s.connection_lost(), p.update_status("Advertising...")),
+                    on_central_dropped=session.central_dropped,
                 )
                 for slot, (session, panel) in enumerate(zip(sessions, panels))
             ]
             ble = MultiplexedBLEPeripheral(
                 virtual_boards, on_fatal=fatal,
-                multi_connect=state["multi"], adapter=adapter,
+                connection_mode=state["mode"], adapter=adapter,
                 readvertise_delay_s=readvertise_delay_s, att_log=sniff)
         state["ble"] = ble
         ble.start()
@@ -748,8 +773,9 @@ def main() -> int:
     logger.info("Mode: %s", "headless" if headless else "GUI")
     logger.info("Adapter: %s", args.adapter)
     logger.info("Virtual boards: %d", args.instances)
-    multi = args.connections == "multi"
-    logger.info("Connections: %s", args.connections)
+    connection_mode, mode_reason = resolve_connection_mode(
+        args.connections, board.key)
+    logger.info("Connection mode: %s (%s)", connection_mode, mode_reason)
 
     # Fail fast on machines without BlueZ / without THIS adapter instead of
     # silently advertising into the void.
@@ -766,15 +792,16 @@ def main() -> int:
         if headless:
             if args.instances == 2:
                 return _run_headless_multi(
-                    [session, second_session], multi, args.adapter,
+                    [session, second_session], connection_mode, args.adapter,
                     args.readvertise_delay, args.att_log)
-            return _run_headless(session, multi, args.adapter,
+            return _run_headless(session, connection_mode, args.adapter,
                                  args.readvertise_delay, args.att_log)
         return _run_gui(
             sel, second_sel, args.api_level, args.serial, second_serial,
-            multi, args.instances, args.adapter, args.window_height,
+            connection_mode, args.instances, args.adapter, args.window_height,
             args.fullscreen, args.controller, args.strict_pacing,
-            args.readvertise_delay, shiny, args.att_log)
+            args.readvertise_delay, shiny, args.att_log,
+            connection_auto=args.connections == AUTO)
     finally:
         logger.info("Goodbye")
 
