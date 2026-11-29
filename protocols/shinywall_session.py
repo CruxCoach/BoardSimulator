@@ -21,7 +21,8 @@ from ble.gatt import (CharacteristicSpec, GattProfile, GattUpdate, ServiceSpec,
 from board_state import ShinyWallBoardState
 from boards import Board
 from protocols.session import Session
-from protocols.shinywall import ACK, UNDERSTOOD, ShinyWallOptions
+from protocols.shinywall import (ACK, SCHEME_LEGACY, UNDERSTOOD,
+                                 ShinyWallOptions, scheme_codes)
 
 logger = logging.getLogger(__name__)
 
@@ -100,11 +101,16 @@ class ShinyWallSession(Session):
         self._ack_uuid = self.options.notify_uuid or config.SHINYWALL_WRITE_UUID
         self.window_title = (f"Shiny Wall Simulator — {variant.display_name} "
                              f"({self.hold_count} holds)")
-        logger.info("Shiny Wall %s: %d holds, vector length %s, codes %s, "
-                    "LEDs on disconnect: %s, positions: %s",
-                    variant.key, self.hold_count, self.options.length_mode,
-                    self.options.codes_mode, self.options.on_disconnect,
-                    self.geometry.source)
+        logger.info("Shiny Wall %s: %d holds, code scheme %s (%s), vector "
+                    "length %s, unknown codes %s, LEDs on disconnect: %s, "
+                    "positions: %s", variant.key, self.hold_count,
+                    self.options.scheme, scheme_codes(self.options.scheme),
+                    self.options.length_mode, self.options.codes_mode,
+                    self.options.on_disconnect, self.geometry.source)
+        if self.options.scheme == SCHEME_LEGACY:
+            logger.warning("Code scheme legacy: vectors read as 2/4/6/8 (static "
+                           "reading of app 1.1.4, what CruxCoach 0.2.5 sends); "
+                           "the official app 1.1.7 sends 1/2/3/4")
 
     def _link(self, peer: str | None) -> _ShinyLink:
         from protocols.shinywall import ShinyWallProtocol
@@ -114,7 +120,7 @@ class ShinyWallSession(Session):
             link = _ShinyLink(ShinyWallProtocol(
                 self.hold_count, self._queue_state,
                 self.options.length_mode, self.options.codes_mode,
-                current=self._wall))
+                current=self._wall, scheme=self.options.scheme))
             self._links[peer] = link
         return link
 

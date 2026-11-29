@@ -6,11 +6,16 @@ APP-BEHAVIOUR-REPORT; no firmware or hardware was available):
 
 - ``-`` clears the wall (no terminating dot).
 - ``+<digits>.`` sets the whole wall: one digit per physical hold
-  ``0 … hold_count-1`` without separators (0 off, 2 start, 4 hand, 6 foot,
-  8 top). The official app sends ``-`` first, then this vector.
+  ``0 … hold_count-1`` without separators. The official app sends ``-``
+  first, then this vector. Its codes depend on the scheme (``--shiny-scheme``):
+  ``official`` (default) 0 off, 1 start, 2 hand, 3 foot, 4 top — what the
+  official app 1.1.7 sent to this simulator (28/29 Nov 2026, matched hold by
+  hold against the routes' catalogue data); ``legacy`` 0 off, 2 start,
+  4 hand, 6 foot, 8 top — an older static reading of app 1.1.4, which
+  CruxCoach 0.2.5 sends.
 - ``*<r><id>.`` sets one hold without clearing (the official app's route
-  editor): role digit ``r`` (0 off, 1 start, 2 hand, 3 foot, 4 top — not the
-  vector codes) and the hold id, taken as the vector index. ``*@.`` is the
+  editor): role digit ``r`` (0 off, 1 start, 2 hand, 3 foot, 4 top, in both
+  schemes) and the hold id, taken as the vector index. ``*@.`` is the
   disco mode (maintenance) and ``*a/b/….`` a game command; both are logged
   only, their effect is not known.
 - ``f<initFootLeds>.`` sent once after connecting when the wall has the
@@ -27,8 +32,13 @@ instead of guessed around:
   fits and reported (``lenient``, the default) or rejected with the state
   unchanged (``strict``).
 - A byte in a vector that is not a digit is an invalid code: that hold
-  stays off. A digit that is not a known code is reported and switched off
-  (``reject``, the default) or kept as an unknown role (``accept``).
+  stays off. A digit the scheme does not know (5-9 official; 1, 3, 5, 7, 9
+  legacy) is reported and switched off (``reject``, the default) or kept as
+  an unknown role (``accept``).
+
+The decoded wall maps hold index -> role (1 start, 2 hand, 3 foot, 4 top),
+whatever the scheme, so colours and letters follow the role, not the digit;
+an accepted unknown code ``d`` is kept as ``UNKNOWN_BASE + d``.
 - ``-`` inside a message discards the partial message, then clears.
 - Bytes outside any message (spaces, control bytes, a stray ``.``) are
   reported as garbage once per run.
@@ -45,30 +55,58 @@ from typing import Callable, Iterable, Mapping, Sequence
 
 import config
 
-CODE_OFF = 0
-CODE_START = 2
-CODE_HAND = 4
-CODE_FOOT = 6
-CODE_TOP = 8
+# Roles of the decoded wall (state values), the same in every scheme.
+ROLE_OFF = 0
+ROLE_START = 1
+ROLE_HAND = 2
+ROLE_FOOT = 3
+ROLE_TOP = 4
 ROLE_NAMES: dict[int, str] = {
-    CODE_START: "start", CODE_HAND: "hand", CODE_FOOT: "foot", CODE_TOP: "top",
+    ROLE_START: "start", ROLE_HAND: "hand", ROLE_FOOT: "foot", ROLE_TOP: "top",
 }
-KNOWN_CODES = frozenset({CODE_OFF, *ROLE_NAMES})
 ROLE_LETTERS: dict[int, str] = {
-    CODE_START: "S", CODE_HAND: "H", CODE_FOOT: "F", CODE_TOP: "T",
+    ROLE_START: "S", ROLE_HAND: "H", ROLE_FOOT: "F", ROLE_TOP: "T",
 }
 # Simulator display colours (neutral, not the vendor's); mirrored in
 # mobile/shared/protocols.js.
 ROLE_RGB: dict[int, tuple[int, int, int]] = {
-    CODE_START: (34, 221, 68), CODE_HAND: (58, 140, 255),
-    CODE_FOOT: (255, 210, 31), CODE_TOP: (255, 59, 59),
+    ROLE_START: (34, 221, 68), ROLE_HAND: (58, 140, 255),
+    ROLE_FOOT: (255, 210, 31), ROLE_TOP: (255, 59, 59),
 }
 UNKNOWN_RGB = (255, 255, 255)
-# Role digits of the single-hold command '*<r><id>.' (the app's route
-# editor), mapped to the vector codes.
-EDITOR_ROLES: dict[int, int] = {
-    0: CODE_OFF, 1: CODE_START, 2: CODE_HAND, 3: CODE_FOOT, 4: CODE_TOP,
+# An accepted unknown vector code d is kept as UNKNOWN_BASE + d, so it never
+# reads as a role (legacy's unknown 1 and 3 are roles under official).
+UNKNOWN_BASE = 10
+
+# State-vector code schemes: vector digit -> role.
+SCHEME_OFFICIAL = "official"
+SCHEME_LEGACY = "legacy"
+SCHEMES = (SCHEME_OFFICIAL, SCHEME_LEGACY)
+VECTOR_ROLES: dict[str, dict[int, int]] = {
+    # Official app 1.1.7 against this simulator, 28/29 Nov 2026: full
+    # routes matched hold by hold against the catalogue's role lists.
+    SCHEME_OFFICIAL: {0: ROLE_OFF, 1: ROLE_START, 2: ROLE_HAND,
+                      3: ROLE_FOOT, 4: ROLE_TOP},
+    # Older static reading of app 1.1.4; what CruxCoach 0.2.5 sends.
+    SCHEME_LEGACY: {0: ROLE_OFF, 2: ROLE_START, 4: ROLE_HAND,
+                    6: ROLE_FOOT, 8: ROLE_TOP},
 }
+# Role digits of the single-hold command '*<r><id>.' (the app's route
+# editor); the same in both schemes.
+EDITOR_ROLES: dict[int, int] = {
+    0: ROLE_OFF, 1: ROLE_START, 2: ROLE_HAND, 3: ROLE_FOOT, 4: ROLE_TOP,
+}
+
+
+def scheme_codes(scheme: str) -> str:
+    """``0 off, 1 start, 2 hand, 3 foot, 4 top`` for a scheme (log lines)."""
+    return ", ".join(f"{digit} {ROLE_NAMES.get(role, 'off')}"
+                     for digit, role in VECTOR_ROLES[scheme].items())
+
+
+def unknown_code(value: int) -> int:
+    """The vector digit an accepted unknown state value stands for."""
+    return value - UNKNOWN_BASE if value >= UNKNOWN_BASE else value
 
 CMD_CLEAR = ord("-")
 CMD_STATE = ord("+")
@@ -151,6 +189,7 @@ class ShinyWallOptions:
     hold_count: int | None = None
     length_mode: str = LENGTH_LENIENT
     codes_mode: str = CODES_REJECT
+    scheme: str = SCHEME_OFFICIAL
     mtu: int | None = None
     delay_ms: float = 0.0
     on_disconnect: str = DISCONNECT_KEEP
@@ -171,6 +210,8 @@ class ShinyWallOptions:
             raise ValueError(f"--shiny-length must be one of {LENGTH_MODES}")
         if self.codes_mode not in CODES_MODES:
             raise ValueError(f"--shiny-codes must be one of {CODES_MODES}")
+        if self.scheme not in SCHEMES:
+            raise ValueError(f"--shiny-scheme must be one of {SCHEMES}")
         if self.on_disconnect not in DISCONNECT_MODES:
             raise ValueError(
                 f"--shiny-on-disconnect must be one of {DISCONNECT_MODES}")
@@ -212,16 +253,17 @@ def _index_list(indices: Sequence, limit: int = 24) -> str:
     return f"[{shown}{', …' if len(indices) > limit else ''}]"
 
 
-def summarize(codes: Mapping[int, int]) -> str:
+def summarize(roles: Mapping[int, int]) -> str:
     """``start 2 [12, 40], hand 5 […], foot 0 [], top 1 [300]`` (+ unknown)."""
     parts = []
-    for code, role in ROLE_NAMES.items():
-        indices = sorted(i for i, c in codes.items() if c == code)
-        parts.append(f"{role} {len(indices)} {_index_list(indices)}")
-    unknown = sorted(i for i, c in codes.items() if c not in KNOWN_CODES)
+    for role, name in ROLE_NAMES.items():
+        indices = sorted(i for i, r in roles.items() if r == role)
+        parts.append(f"{name} {len(indices)} {_index_list(indices)}")
+    unknown = sorted(i for i, r in roles.items()
+                     if r and r not in ROLE_NAMES)
     if unknown:
-        parts.append(f"unknown {len(unknown)} "
-                     + _index_list([f"{i}={codes[i]}" for i in unknown]))
+        parts.append(f"unknown {len(unknown)} " + _index_list(
+            [f"{i}={unknown_code(roles[i])}" for i in unknown]))
     return ", ".join(parts)
 
 
@@ -233,11 +275,12 @@ def _starts_message(byte: int) -> bool:
 class ShinyWallProtocol:
     """Streaming decoder for one central's writes.
 
-    ``on_state`` receives the complete new wall state (hold index -> code,
+    ``on_state`` receives the complete new wall state (hold index -> role,
     lit holds only) after every clear, applied vector and single-hold
-    command. A single-hold command changes the wall as ``current()`` returns
-    it (the session passes the wall shared by all centrals); by default the
-    decoder's own last state.
+    command; ``scheme`` picks how vector digits map to roles. A single-hold
+    command changes the wall as ``current()`` returns it (the session passes
+    the wall shared by all centrals); by default the decoder's own last
+    state.
     """
 
     COMMAND_LIMIT = 4096
@@ -247,12 +290,17 @@ class ShinyWallProtocol:
                  length_mode: str = LENGTH_LENIENT,
                  codes_mode: str = CODES_REJECT,
                  max_message_bytes: int | None = None,
-                 current: Callable[[], Mapping[int, int]] | None = None) -> None:
+                 current: Callable[[], Mapping[int, int]] | None = None,
+                 scheme: str = SCHEME_OFFICIAL) -> None:
         if hold_count < 1:
             raise ValueError("hold_count must be positive")
+        if scheme not in VECTOR_ROLES:
+            raise ValueError(f"scheme must be one of {SCHEMES}")
         self.hold_count = hold_count
         self.length_mode = length_mode
         self.codes_mode = codes_mode
+        self.scheme = scheme
+        self._roles = VECTOR_ROLES[scheme]
         self.max_message_bytes = max_message_bytes or max(
             self.COMMAND_LIMIT, 4 * hold_count)
         self._on_state = on_state
@@ -386,20 +434,20 @@ class ShinyWallProtocol:
                        f"payload {_shown(payload)}; ignored")
 
     def _vector(self, payload: bytes) -> None:
-        codes: list[int] = []
+        codes: list[int] = []   # role per hold (or UNKNOWN_BASE + digit)
         invalid: list[int] = []
         unknown: list[int] = []
         for index, byte in enumerate(payload):
             if not 0x30 <= byte <= 0x39:
                 invalid.append(index)
-                codes.append(CODE_OFF)
+                codes.append(ROLE_OFF)
                 continue
-            value = byte - 0x30
-            if value not in KNOWN_CODES:
+            role = self._roles.get(byte - 0x30)
+            if role is None:
                 unknown.append(index)
-                if self.codes_mode == CODES_REJECT:
-                    value = CODE_OFF
-            codes.append(value)
+                role = (UNKNOWN_BASE + byte - 0x30
+                        if self.codes_mode == CODES_ACCEPT else ROLE_OFF)
+            codes.append(role)
         if invalid:
             shown = ", ".join(f"{i}={_shown(payload[i:i + 1])}"
                               for i in invalid[:12])
@@ -410,8 +458,10 @@ class ShinyWallProtocol:
             action = ("kept as unknown role" if self.codes_mode == CODES_ACCEPT
                       else "hold(s) left off")
             shown = ", ".join(f"{i}={payload[i] - 0x30}" for i in unknown[:12])
-            self._emit(EV_UNKNOWN, f"{len(unknown)} unknown code(s), {action}: "
-                       f"{shown}{', …' if len(unknown) > 12 else ''}", unknown)
+            self._emit(EV_UNKNOWN, f"{len(unknown)} unknown code(s) for the "
+                       f"{self.scheme} scheme ({scheme_codes(self.scheme)}), "
+                       f"{action}: {shown}{', …' if len(unknown) > 12 else ''}",
+                       unknown)
         count = len(codes)
         if count != self.hold_count:
             tail = [i for i in range(self.hold_count, count) if codes[i]]
@@ -456,16 +506,15 @@ class ShinyWallProtocol:
                        f"(holds 0..{self.hold_count - 1}); ignored", (index,))
             return
         wall = dict(self._current())
-        code = EDITOR_ROLES[role]
-        if code:
-            wall[index] = code
+        role = EDITOR_ROLES[role]
+        if role:
+            wall[index] = role
         else:
             wall.pop(index, None)
         self._emit(EV_HOLD, f"{shown} hold {index} -> "
-                   f"{ROLE_NAMES.get(code, 'off')}; {len(wall)} lit",
-                   (index,) if code else ())
+                   f"{ROLE_NAMES.get(role, 'off')}; {len(wall)} lit",
+                   (index,) if role else ())
         self._publish(wall)
-
 
     def _changes(self, shown: str, parts: list[bytes]) -> None:
         """``*<role><id>/<role><id>/….``: several holds at once, the rest of
@@ -485,12 +534,12 @@ class ShinyWallProtocol:
                 return
             changes[index] = EDITOR_ROLES[role]
         wall = dict(self._current())
-        for index, code in changes.items():
-            if code:
-                wall[index] = code
+        for index, role in changes.items():
+            if role:
+                wall[index] = role
             else:
                 wall.pop(index, None)
-        lit = sorted(i for i, c in changes.items() if c)
+        lit = sorted(i for i, r in changes.items() if r)
         self._emit(EV_GAME, f"{shown} {len(changes)} hold(s) changed; "
                    f"{len(wall)} lit — {summarize(wall)}", tuple(lit))
         self._publish(wall)
@@ -505,11 +554,21 @@ def encode_vector(codes: Sequence[int]) -> bytes:
     return b"+" + bytes(0x30 + int(c) for c in codes) + b"."
 
 
-def state_vector(holds: Mapping[int, int], hold_count: int) -> list[int]:
-    """Codes for every hold from a sparse ``index -> code`` map."""
-    codes = [CODE_OFF] * hold_count
-    for index, code in holds.items():
-        codes[index] = code
+def state_vector(holds: Mapping[int, int], hold_count: int,
+                 scheme: str = SCHEME_OFFICIAL) -> list[int]:
+    """Vector digits for every hold from a sparse ``index -> role`` map.
+
+    An accepted unknown value (``UNKNOWN_BASE + d``) goes out as ``d``.
+    """
+    digits = {role: digit for digit, role in VECTOR_ROLES[scheme].items()}
+    codes = [0] * hold_count
+    for index, role in holds.items():
+        if role in digits:
+            codes[index] = digits[role]
+        elif role >= UNKNOWN_BASE:
+            codes[index] = unknown_code(role)
+        else:
+            raise ValueError(f"role {role} has no {scheme} vector code")
     return codes
 
 
@@ -519,14 +578,15 @@ def chunks(message: bytes, mtu: int = 23) -> list[bytes]:
     return [message[i:i + size] for i in range(0, len(message), size)] or [b""]
 
 
-def encode_hold(index: int, code: int) -> bytes:
+def encode_hold(index: int, role: int) -> bytes:
     """``*<role><id>.`` for one hold, as the official app's route editor."""
-    role = {c: r for r, c in EDITOR_ROLES.items()}[code]
+    if role not in EDITOR_ROLES:
+        raise ValueError(f"role {role} is not a route-editor role (0-4)")
     return f"*{role}{index}.".encode()
 
 
-def route_writes(holds: Mapping[int, int], hold_count: int,
-                 mtu: int = 23) -> list[bytes]:
+def route_writes(holds: Mapping[int, int], hold_count: int, mtu: int = 23,
+                 scheme: str = SCHEME_OFFICIAL) -> list[bytes]:
     """The writes for showing a route: ``-``, then the chunked vector."""
     return chunks(b"-", mtu) + chunks(
-        encode_vector(state_vector(holds, hold_count)), mtu)
+        encode_vector(state_vector(holds, hold_count, scheme)), mtu)

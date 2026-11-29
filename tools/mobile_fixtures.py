@@ -18,7 +18,8 @@ from boards import BOARDS
 from protocols.aurora_encoder import encode_climb_v2, encode_climb_v3, hex_to_color_byte
 from protocols.quantum import Command, WireVersion, encode, encode_chunks
 from protocols.session import create_session
-from protocols.shinywall import (ROLE_RGB, UNKNOWN_RGB, ShinyWallOptions,
+from protocols.shinywall import (ROLE_FOOT, ROLE_HAND, ROLE_RGB, ROLE_START,
+                                 ROLE_TOP, UNKNOWN_RGB, ShinyWallOptions,
                                  encode_vector, route_writes, state_vector)
 
 
@@ -38,7 +39,8 @@ def trace(item: dict, writes: list[bytes | None], api: int = 3,
     options = None
     if shiny is not None:
         options = ShinyWallOptions(length_mode=shiny["length"],
-                                   codes_mode=shiny["codes"], ack=shiny["ack"])
+                                   codes_mode=shiny["codes"],
+                                   scheme=shiny["scheme"], ack=shiny["ack"])
     session = create_session(board, board.variant_for(item["layout"]), item["size"],
                              api if item["family"] == "aurora" else None, None,
                              shiny=options)
@@ -76,16 +78,21 @@ def trace(item: dict, writes: list[bytes | None], api: int = 3,
     return result
 
 
-def shiny_writes(holds: int) -> list[bytes | None]:
-    """Every decoder path, as the official app and broken apps would send."""
-    route = {0: 2, 1: 2, holds // 4: 4, holds // 2: 4, holds // 8: 6, holds - 11: 8}
-    vector = encode_vector(state_vector(route, holds))
+def shiny_writes(holds: int, scheme: str = "official") -> list[bytes | None]:
+    """Every decoder path, as the official app and broken apps would send.
+
+    The route is encoded in ``scheme``; the fixed vectors below hold digits
+    that are unknown in one scheme or the other.
+    """
+    route = {0: ROLE_START, 1: ROLE_START, holds // 4: ROLE_HAND,
+             holds // 2: ROLE_HAND, holds // 8: ROLE_FOOT, holds - 11: ROLE_TOP}
+    vector = encode_vector(state_vector(route, holds, scheme))
     bad = bytearray(vector)
     bad[3], bad[4], bad[5] = ord("x"), ord("5"), ord("9")
-    writes: list[bytes | None] = [b"\r\n "] + route_writes(route, holds, mtu=23)
-    writes += route_writes(route, holds, mtu=517)
+    writes: list[bytes | None] = [b"\r\n "] + route_writes(route, holds, 23, scheme)
+    writes += route_writes(route, holds, 517, scheme)
     writes += [vector[:40] + b"-" + vector[:60], vector[60:],      # '-' mid-vector
-               b"+2468.", encode_vector([2] * (holds + 3)),        # short / long
+               b"+2468.", b"+1234.", encode_vector([2] * (holds + 3)),  # short / long
                bytes(bad), b"f3.", b"*12/4.", b"Z9.\x00",
                b"." + b"+".join(b"0" for _ in range(holds)) + b".",  # old format
                b"+" + b"4" * 5000 + b"." + vector[:30], None,      # overflow, link loss
@@ -159,9 +166,16 @@ def build_shiny(catalog: list[dict]) -> list[dict]:
         if item["family"] != "shinywall":
             continue
         writes = shiny_writes(item["holdCount"])
-        traces.append(trace(item, writes, shiny=dict(length="lenient", codes="reject", ack=True)))
+        traces.append(trace(item, writes, shiny=dict(
+            length="lenient", codes="reject", scheme="official", ack=True)))
         if item["layout"] == "st1":
-            traces.append(trace(item, writes, shiny=dict(length="strict", codes="accept", ack=False)))
+            traces.append(trace(item, writes, shiny=dict(
+                length="strict", codes="accept", scheme="official", ack=False)))
+            # CruxCoach 0.2.5's 2/4/6/8 vectors on a legacy-scheme wall.
+            for codes in ("reject", "accept"):
+                traces.append(trace(item, shiny_writes(item["holdCount"], "legacy"),
+                                    shiny=dict(length="lenient", codes=codes,
+                                               scheme="legacy", ack=True)))
     return traces
 
 

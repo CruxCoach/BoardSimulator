@@ -13,8 +13,7 @@ import tkinter as tk
 from typing import Callable
 
 from board_state import ShinyHoldMap
-from protocols.shinywall import (CODE_FOOT, CODE_HAND, CODE_START, CODE_TOP,
-                                 ROLE_NAMES, ROLE_RGB, UNKNOWN_RGB)
+from protocols.shinywall import ROLE_NAMES, ROLE_RGB, UNKNOWN_RGB
 from render.layout import MIN_BOARD_HEIGHT, fit_board
 from render.switching import BoardBar
 from selection import Selection
@@ -24,7 +23,8 @@ logger = logging.getLogger(__name__)
 
 BACKGROUND = "#15171c"
 DOT = "#3a404c"
-ROLE_COLORS = {code: "#%02x%02x%02x" % rgb for code, rgb in ROLE_RGB.items()}
+# Keyed by role (the decoded state), not by the vector digit.
+ROLE_COLORS = {role: "#%02x%02x%02x" % rgb for role, rgb in ROLE_RGB.items()}
 UNKNOWN_COLOR = "#%02x%02x%02x" % UNKNOWN_RGB
 
 
@@ -61,9 +61,9 @@ class ShinyWallGUI:
                      on_connections, instance_count, on_instances).pack(fill=tk.X)
         self._legend = tk.Frame(parent, bg=BACKGROUND)
         self._legend.pack(fill=tk.X)
-        for code in (CODE_START, CODE_HAND, CODE_FOOT, CODE_TOP):
-            tk.Label(self._legend, text=f"● {ROLE_NAMES[code]}", bg=BACKGROUND,
-                     fg=ROLE_COLORS[code], padx=6).pack(side=tk.LEFT)
+        for role, name in ROLE_NAMES.items():
+            tk.Label(self._legend, text=f"● {name}", bg=BACKGROUND,
+                     fg=ROLE_COLORS[role], padx=6).pack(side=tk.LEFT)
         tk.Label(self._legend, text="● unknown code", bg=BACKGROUND,
                  fg=UNKNOWN_COLOR, padx=6).pack(side=tk.LEFT)
         source = geometry.source
@@ -112,13 +112,13 @@ class ShinyWallGUI:
         for hold in self._geometry.holds:
             u, v = self._geometry.to_unit(hold)
             x, y = off_x + u * board_w, off_y + v * board_h
-            code = self._holds.get(hold.index)
-            if not code:
+            role = self._holds.get(hold.index)
+            if not role:
                 size = dot * (0.7 if hold.kind == "small" else 1.0)
                 canvas.create_oval(x - size, y - size, x + size, y + size,
                                    fill=DOT, outline="")
                 continue
-            color = ROLE_COLORS.get(code, UNKNOWN_COLOR)
+            color = ROLE_COLORS.get(role, UNKNOWN_COLOR)
             canvas.create_oval(x - radius, y - radius, x + radius, y + radius,
                                outline=color, width=max(2, radius * 0.25))
             canvas.create_text(x, y, text=str(hold.index), fill=color,

@@ -20,15 +20,15 @@ from ble.gatt import GattCharacteristic, WriteInfo, build_application, current_w
 from boards import board_for
 from protocols.session import create_session
 from protocols.shinywall_session import ShinyWallSession
-from protocols.shinywall import (CODE_FOOT, CODE_HAND, CODE_START, CODE_TOP,
-                                 ShinyWallOptions, encode_vector, route_writes,
-                                 state_vector)
+from protocols.shinywall import (ROLE_FOOT, ROLE_HAND, ROLE_START, ROLE_TOP,
+                                 UNKNOWN_BASE, ShinyWallOptions, encode_vector,
+                                 route_writes, state_vector)
 from render.shinywall_headless import render_holds_text
 from shinywall_geometry import GEOMETRY_FORMAT, ShinyWallGeometry
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PEER = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"
-ROUTE = {0: CODE_START, 12: CODE_HAND, 13: CODE_FOOT, 310: CODE_TOP}
+ROUTE = {0: ROLE_START, 12: ROLE_HAND, 13: ROLE_FOOT, 310: ROLE_TOP}
 
 
 def make(layout: str = "st1", **options) -> ShinyWallSession:
@@ -367,12 +367,14 @@ class TestGeometry:
         geometry = ShinyWallGeometry(variant, path=str(path))
         assert [h.index for h in geometry.holds] == [0, 3]
         assert geometry.absent == {1, 2} and geometry.hold(3).kind == "small"
-        assert render_holds_text(geometry, {0: 2, 3: 8}).splitlines() == ["S", " T"]
+        assert render_holds_text(geometry, {0: ROLE_START, 3: ROLE_TOP}
+                                 ).splitlines() == ["S", " T"]
         session = make(geometry_path=str(path))
         caplog.set_level(logging.INFO)
-        session.feed(b"+2040.")
+        session.feed(b"+1020.")
         assert "ABSENT lit index(es) [2]" in caplog.text
-        assert session.state.get_holds() == {0: 2, 2: 4}  # shown, but reported
+        # shown, but reported
+        assert session.state.get_holds() == {0: ROLE_START, 2: ROLE_HAND}
 
     def test_geometry_file_errors_are_loud(self, tmp_path) -> None:
         variant = board_for("shinywall").variant_for("st2")
@@ -409,14 +411,15 @@ class TestGeometry:
         char = wire(session)
         write(char, encode_vector(state_vector(ROUTE, 311)), peer=PEER)
         write(char, b"*4005.", peer="/org/bluez/hci0/dev_11_22_33_44_55_66")
-        assert session.state.get_holds() == {**ROUTE, 5: CODE_TOP}
+        assert session.state.get_holds() == {**ROUTE, 5: ROLE_TOP}
 
     def test_headless_grid(self, monkeypatch) -> None:
         import shinywall_geometry
 
         monkeypatch.setattr(shinywall_geometry, "DEFAULT_GEOMETRY_PATH", "/nonexistent")
         variant = board_for("shinywall").variant_for("st1")
-        text = render_holds_text(ShinyWallGeometry(variant), {**ROUTE, 30: 5})
+        text = render_holds_text(ShinyWallGeometry(variant),
+                                 {**ROUTE, 30: UNKNOWN_BASE + 5})
         lines = text.splitlines()
         assert len(lines) == 26  # ceil(311 / 12)
         assert lines[-1] == "S..........."

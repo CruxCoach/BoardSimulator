@@ -76,18 +76,19 @@ const fixtures=require('./generated-fixtures.json');
   assert.equal(shinyStart.profile.name,'ShinyWall_STP_ABC123');
   assert.equal(shinyStart.profile.advertised,'');
   assert.equal(shinyStart.profile.notifyUuid,'beb5483e-36e1-4688-b7f5-ea07361b26a8');
-  assert.deepEqual(shinyStart.profile.shiny,{length:'lenient',codes:'reject',ack:true});
+  assert.deepEqual(shinyStart.profile.shiny,{length:'lenient',codes:'reject',scheme:'official',ack:true});
   assert.match(await wall.locator('[id=identity]').textContent(),/no service UUID advertised/);
   const replies=await page.evaluate(token=>{
     BLE.status('Browser test: mock transport',true,1);
-    const vector=Array.from('+2'+'0'.repeat(150)+'4'+'0'.repeat(158)+'8.',c=>c.charCodeAt(0));
+    const vector=Array.from('+1'+'0'.repeat(150)+'2'+'0'.repeat(158)+'4.',c=>c.charCodeAt(0));
     const out=[BLE.receive([45],'shiny-central',token,1,'request',0)];
     for(let i=0;i<vector.length;i+=507)out.push(BLE.receive(vector.slice(i,i+507),'shiny-central',token,1,'request',100));
     return out;
   },shinyStart.profile.runToken);
   assert.deepEqual(replies,[[{notify:[79,75]}],[{notify:[79,75]}]]);
   assert.equal(await wall.locator('[id=count]').textContent(),'3 lit holds');
-  assert.match(await wall.locator('[id=log]').textContent(),/RX 313 B \(314 total, request\) from shiny-central: 2b32.* '\+20+/);
+  assert.match(await wall.locator('[id=log]').textContent(),/RX 313 B \(314 total, request\) from shiny-central: 2b31.* '\+10+/);
+  assert.match(await wall.locator('[id=log]').textContent(),/Shiny Wall code scheme official \(0 off, 1 start, 2 hand, 3 foot, 4 top\)/);
   await wall.locator('[id=shinyName]').fill('ü'.repeat(15));  // 15 characters, 30 bytes
   await wall.locator('[id=shinyName]').dispatchEvent('change');
   assert.match(await wall.locator('[id=identity]').textContent(),/at most 29/);

@@ -33,11 +33,12 @@
     }
   }
   /* Shiny Wall knobs, mirroring the Linux --name / --no-advertised-uuid /
-   * --shiny-length / --shiny-ack options. The exact name lets the official
+   * --shiny-length / --shiny-scheme / --shiny-ack options (legacy: read
+   * vectors as 2/4/6/8 like CruxCoach 0.2.5 sends them; default official 1/2/3/4). The exact name lets the official
    * app find the simulator (it connects to the first device whose name
    * contains the wall's stored name, "ShinyWall_" when none is stored). */
   const SCAN_NAME_LIMIT=29;
-  function shinyProfile(selected,{name,advertiseUuid=true,strict=false,ack=false}={}) {
+  function shinyProfile(selected,{name,advertiseUuid=true,strict=false,legacy=false,ack=false}={}) {
     const profile=JSON.parse(JSON.stringify(selected));
     if(profile.family!=='shinywall') return profile;
     if(name) {
@@ -46,7 +47,7 @@
       profile.name=name;
     }
     if(!advertiseUuid) profile.advertised='';
-    profile.shiny={length:strict?'strict':'lenient',codes:'reject',ack};
+    profile.shiny={length:strict?'strict':'lenient',codes:'reject',scheme:legacy?'legacy':'official',ack};
     return profile;
   }
   /* Aurora LED box generations, mirroring the Linux --controller option.

@@ -161,10 +161,17 @@ def _parse_args() -> argparse.Namespace:
         help="Vector with the wrong number of codes: 'lenient' (default) "
              "applies what fits and warns, 'strict' rejects it.")
     shiny.add_argument(
+        "--shiny-scheme", default=None, choices=("official", "legacy"),
+        help="State-vector codes: 'official' (default) 0 off, 1 start, "
+             "2 hand, 3 foot, 4 top, as the official app 1.1.7 sends them; "
+             "'legacy' 0/2/4/6/8, the older reading CruxCoach 0.2.5 sends. "
+             "'*<role><id>.' edits use 1-4 in both.")
+    shiny.add_argument(
         "--shiny-codes", default=None, choices=("reject", "accept"),
-        help="Digits other than 0/2/4/6/8 in a state vector: 'reject' "
-             "(default) leaves the hold off, 'accept' shows it as unknown. "
-             "A byte that is not a digit is always invalid.")
+        help="Digits the scheme does not know (official 5-9, legacy odd "
+             "digits) in a state vector: 'reject' (default) leaves the hold "
+             "off, 'accept' shows it as unknown. A byte that is not a digit "
+             "is always invalid.")
     shiny.add_argument(
         "--shiny-mtu", type=int, default=None, metavar="MTU",
         help="ATT MTU of the simulated controller: writes longer than "
@@ -269,7 +276,8 @@ def _parse_args() -> argparse.Namespace:
 
 
 SHINY_FLAGS = ("name", "service_uuid", "no_advertised_uuid", "shiny_holds",
-               "shiny_length", "shiny_codes", "shiny_mtu", "shiny_delay",
+               "shiny_length", "shiny_scheme", "shiny_codes", "shiny_mtu",
+               "shiny_delay",
                "shiny_on_disconnect", "shiny_props", "shiny_ack",
                "shiny_notify_uuid", "shiny_geometry")
 
@@ -299,6 +307,7 @@ def _shiny_options(args):
         values["notify_uuid"] = args.shiny_notify_uuid
     for flag, key in (("shiny_holds", "hold_count"),
                       ("shiny_length", "length_mode"),
+                      ("shiny_scheme", "scheme"),
                       ("shiny_codes", "codes_mode"), ("shiny_mtu", "mtu"),
                       ("shiny_delay", "delay_ms"),
                       ("shiny_on_disconnect", "on_disconnect"),

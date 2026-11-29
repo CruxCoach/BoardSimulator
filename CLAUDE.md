@@ -174,9 +174,15 @@ join as CruxCoach's `getPlacementLedMap`.
 ### Shiny Wall specifics
 
 Protocol source: the official app's BLE code (CruxCoach run folder,
-APP-BEHAVIOUR-REPORT / CONTRACTS §3); no wall or firmware exists to capture.
-The earlier draft `.c0+c1+….` was wrong — the vector is `+` + one digit per
-hold + `.`, after a separate `-`. `ble/gatt.py` sets a `CURRENT_WRITE`
+APP-BEHAVIOUR-REPORT / CONTRACTS §3), confirmed by a capture of the official
+app 1.1.7 against this simulator (28/29 Nov 2026); no wall or firmware exists
+to capture. The earlier draft `.c0+c1+….` was wrong — the vector is `+` + one
+digit per hold + `.`, after a separate `-`. Vector codes: `--shiny-scheme
+official` (default) 1 start, 2 hand, 3 foot, 4 top, as captured and matched
+hold by hold against the catalogue (tests/test_shinywall_scheme.py);
+`legacy` 2/4/6/8 is the older app-1.1.4 reading that CruxCoach 0.2.5 sends.
+The decoded state is index -> role in both schemes (accepted unknown digit d
+= 10 + d), so colours/letters never depend on the digit. `ble/gatt.py` sets a `CURRENT_WRITE`
 context var (type/MTU/offset/peer) around the write callback; the session
 reads it for its `RX …` lines. `ble/att_log.py` sniffs the HCI monitor
 channel (`--att-log`, default on for Shiny) because BlueZ answers MTU,

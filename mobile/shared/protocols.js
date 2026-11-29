@@ -73,14 +73,23 @@
   }
   /* Shiny Wall: '-' clears; '<command><payload>.' otherwise, '+' + one digit
    * per hold + '.' sets the wall. Mirrors protocols/shinywall.py byte by
-   * byte (same event kinds, same states however the stream is split). */
-  const SHINY_RGB={2:[34,221,68],4:[58,140,255],6:[255,210,31],8:[255,59,59]};
+   * byte (same event kinds, same states however the stream is split).
+   * The wall maps index -> role (1 start, 2 hand, 3 foot, 4 top) whatever
+   * the vector scheme, so colours follow the role, not the digit. */
+  const SHINY_RGB={1:[34,221,68],2:[58,140,255],3:[255,210,31],4:[255,59,59]};
   const SHINY_UNKNOWN_RGB=[255,255,255];
-  const SHINY_KNOWN=new Set([0,2,4,6,8]);
+  // Vector digit -> role: official = the official app 1.1.7 (captured
+  // 28/29 Nov 2026), legacy = the app 1.1.4 static reading CruxCoach 0.2.5 sends.
+  const SHINY_SCHEMES={official:{0:0,1:1,2:2,3:3,4:4},legacy:{0:0,2:1,4:2,6:3,8:4}};
+  // An accepted unknown digit d is kept as 10+d, never as a role.
+  const SHINY_UNKNOWN_BASE=10;
   const SHINY_UNDERSTOOD=new Set(['clear','state','hold','disco','game','foot']);
-  // '*<r><id>.' role digits (the app's route editor) -> vector codes.
-  const SHINY_EDITOR=[0,2,4,6,8];
-  const SHINY_ROLE_NAMES={2:'start',4:'hand',6:'foot',8:'top'};
+  // '*<r><id>.' role digits (the app's route editor), the same in both schemes.
+  const SHINY_EDITOR=[0,1,2,3,4];
+  const SHINY_ROLE_NAMES={1:'start',2:'hand',3:'foot',4:'top'};
+  function shinyCodes(scheme) {
+    return Object.entries(SHINY_SCHEMES[scheme]).map(([d,r])=>d+' '+(SHINY_ROLE_NAMES[r]||'off')).join(', ');
+  }
   const DASH=45,PLUS=43,STAR=42,FOOT=102,DOT=46;
   function ascii(bytes) {
     return Array.from(bytes.slice(0,48),b=>b>=32&&b<127?String.fromCharCode(b):'\\x'+b.toString(16).padStart(2,'0')).join('')+
@@ -90,6 +99,8 @@
     constructor(holdCount,emit,diagnostic=()=>{},options={}) {
       this.holdCount=holdCount;this.emit=emit;this.diagnostic=diagnostic;
       this.strict=options.length==='strict';this.accept=options.codes==='accept';this.ack=!!options.ack;
+      this.scheme=options.scheme||'official';this.roles=SHINY_SCHEMES[this.scheme];
+      if(!this.roles)throw new Error('Unknown Shiny Wall code scheme '+this.scheme);
       this.limit=Math.max(4096,4*holdCount);this.events=[];
       // The wall a '*' edit changes; BoardSession shares it across centrals.
       this.shared=options.shared||{state:{}};
@@ -163,9 +174,9 @@
       const role=payload[0]-48,index=Number(String.fromCharCode(...payload.slice(1)));
       if(role>=SHINY_EDITOR.length){this.report('unknown-code',shown+' role '+role+' unknown (0 off, 1 start, 2 hand, 3 foot, 4 top); ignored');return;}
       if(index>=this.holdCount){this.report('invalid',shown+' hold '+index+' is beyond the wall (holds 0..'+(this.holdCount-1)+'); ignored');return;}
-      const wall=Object.assign({},this.shared.state),code=SHINY_EDITOR[role];
-      if(code)wall[index]=code;else delete wall[index];
-      this.report('hold',shown+' hold '+index+' -> '+(SHINY_ROLE_NAMES[code]||'off')+'; '+Object.keys(wall).length+' lit');
+      const wall=Object.assign({},this.shared.state),value=SHINY_EDITOR[role];
+      if(value)wall[index]=value;else delete wall[index];
+      this.report('hold',shown+' hold '+index+' -> '+(SHINY_ROLE_NAMES[value]||'off')+'; '+Object.keys(wall).length+' lit');
       this.publish(wall);
     }
     changes(shown,payload) {
@@ -177,7 +188,7 @@
         changes[index]=SHINY_EDITOR[role];
       }
       const wall=Object.assign({},this.shared.state);
-      for(const [index,code] of Object.entries(changes)){if(code)wall[index]=code;else delete wall[index];}
+      for(const [index,role] of Object.entries(changes)){if(role)wall[index]=role;else delete wall[index];}
       this.report('game',shown+' '+Object.keys(changes).length+' hold(s) changed; '+Object.keys(wall).length+' lit');
       this.publish(wall);
     }
@@ -185,12 +196,13 @@
       const codes=[],invalid=[],unknown=[];
       payload.forEach((b,i)=>{
         if(b<48||b>57){invalid.push(i);codes.push(0);return;}
-        let value=b-48;
-        if(!SHINY_KNOWN.has(value)){unknown.push(i);if(!this.accept)value=0;}
-        codes.push(value);
+        let role=this.roles[b-48];
+        if(role===undefined){unknown.push(i);role=this.accept?SHINY_UNKNOWN_BASE+b-48:0;}
+        codes.push(role);
       });
       if(invalid.length)this.report('invalid',invalid.length+' invalid code(s), hold(s) left off: '+invalid.slice(0,12).join(', '));
-      if(unknown.length)this.report('unknown-code',unknown.length+' unknown code(s), '+(this.accept?'kept as unknown role':'hold(s) left off')+': '+unknown.slice(0,12).join(', '));
+      if(unknown.length)this.report('unknown-code',unknown.length+' unknown code(s) for the '+this.scheme+' scheme ('+shinyCodes(this.scheme)+'), '+
+        (this.accept?'kept as unknown role':'hold(s) left off')+': '+unknown.slice(0,12).map(i=>i+'='+(payload[i]-48)).join(', '));
       if(codes.length!==this.holdCount) {
         this.report('length','vector has '+codes.length+' codes, this wall has '+this.holdCount+' holds');
         if(this.strict){this.report('reject','strict length: vector rejected, wall unchanged');return;}
@@ -198,10 +210,10 @@
       const state={};
       codes.slice(0,this.holdCount).forEach((c,i)=>{if(c)state[i]=c;});
       const count=role=>Object.values(state).filter(c=>c===role).length;
-      this.report('state',Math.min(codes.length,this.holdCount)+' codes applied — start '+count(2)+', hand '+count(4)+', foot '+count(6)+', top '+count(8)+'; '+(this.holdCount-Object.keys(state).length)+' off');
+      this.report('state',Math.min(codes.length,this.holdCount)+' codes applied — start '+count(1)+', hand '+count(2)+', foot '+count(3)+', top '+count(4)+'; '+(this.holdCount-Object.keys(state).length)+' off');
       this.publish(state);
     }
   }
-  root.BoardProtocols={Aurora,Moon,ShinyWall,SHINY_RGB};
+  root.BoardProtocols={Aurora,Moon,ShinyWall,SHINY_RGB,SHINY_SCHEMES,shinyCodes};
   if(typeof module!=='undefined') module.exports=root.BoardProtocols;
 })(globalThis);

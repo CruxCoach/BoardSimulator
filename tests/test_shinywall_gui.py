@@ -5,6 +5,7 @@ import sys
 from types import ModuleType
 
 from boards import board_for
+from protocols.shinywall import UNKNOWN_BASE
 from shinywall_geometry import ShinyWallGeometry
 
 
@@ -48,13 +49,15 @@ def test_lit_holds_are_role_rings_with_their_index(monkeypatch) -> None:
     panel = object.__new__(gui.ShinyWallGUI)
     panel._geometry = ShinyWallGeometry(board_for("shinywall").variant_for("st1"))
     panel._canvas = Canvas()
-    panel._holds = {0: 2, 40: 4, 150: 6, 300: 8, 7: 5}
+    # Decoded roles (1 start, 2 hand, 3 foot, 4 top) and an unknown code 5.
+    panel._holds = {0: 1, 40: 2, 150: 3, 300: 4, 7: UNKNOWN_BASE + 5}
     panel._draw()
 
     rings = [kw["outline"] for _c, kw in panel._canvas.ovals if kw.get("outline")]
-    assert sorted(rings) == sorted([gui.ROLE_COLORS[2], gui.ROLE_COLORS[4],
-                                    gui.ROLE_COLORS[6], gui.ROLE_COLORS[8],
+    assert sorted(rings) == sorted([gui.ROLE_COLORS[1], gui.ROLE_COLORS[2],
+                                    gui.ROLE_COLORS[3], gui.ROLE_COLORS[4],
                                     gui.UNKNOWN_COLOR])
+    assert gui.ROLE_COLORS[1] == "#22dd44" and gui.ROLE_COLORS[4] == "#ff3b3b"
     dots = [kw for _c, kw in panel._canvas.ovals if kw.get("fill") == gui.DOT]
     assert len(dots) == 311 - 5
     assert sorted(kw["text"] for _x, _y, kw in panel._canvas.texts) == sorted(

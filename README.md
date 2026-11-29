@@ -15,7 +15,7 @@ mobile apps use native BLE with a shared offline board view:
 | **Touchstone** | Aurora | Winter 2020 | 1–4 |
 | **MoonBoard** | NUS/ASCII | 2016, Masters 2017, Masters 2019, 2024, Mini 2020 | Token-based |
 | **Quantum Board** | CRC16/MODBUS + legacy JSON | XL, L, M, S, Belay | Start / step / finish / route |
-| **Shiny Wall** | ASCII state vector (`-`, `+<digit per hold>.`) | Standard (st1), Full (st4), Max (st2), Max Full (st5), Mini (st0) | Codes 2 / 4 / 6 / 8 |
+| **Shiny Wall** | ASCII state vector (`-`, `+<digit per hold>.`) | Standard (st1), Full (st4), Max (st2), Max Full (st5), Mini (st0) | Codes 1 / 2 / 3 / 4 (legacy 2 / 4 / 6 / 8) |
 
 The PC acts as a BLE peripheral via the local Bluetooth adapter (BlueZ)
 and accepts connections from the respective official app or from
@@ -27,7 +27,7 @@ as an ASCII grid on stdout.
 
 | Platform | Implementation | Build/install status | Simultaneous boards |
 |---|---|---|---|
-| Linux | Python, BlueZ, Tk or headless | Existing runtime; 471 automated tests | Existing multi-adapter / two-instance modes |
+| Linux | Python, BlueZ, Tk or headless | Existing runtime; 699 automated tests | Existing multi-adapter / two-instance modes |
 | Android 9+ | Native Java GATT server/advertiser, offline WebView | Debug APK built/linted; Android 15 install, advertising and live RX checked | Two experimental disjoint GATT endpoints; overlapping profiles pending |
 | iOS 15+ | Native Swift CoreBluetooth, offline WKWebView | Unsigned device and simulator compilation in macOS CI; signing/device tests pending | Two experimental disjoint GATT endpoints; overlapping profiles pending |
 
@@ -169,6 +169,10 @@ sudo venv/bin/python main.py --board shinywall --layout st5 \
     --name "ShinyWall_STMF_ABC123" --no-advertised-uuid --shiny-ack \
     --shiny-length strict --headless
 
+# …reading vectors as 2/4/6/8 (what CruxCoach 0.2.5 sends) instead of the
+# official app's 1/2/3/4
+sudo venv/bin/python main.py --board shinywall --shiny-scheme legacy --headless
+
 # So iLL in headless mode
 sudo venv/bin/python main.py --board soill --headless
 
@@ -219,7 +223,8 @@ Shiny Wall only (each aborts with an error on other boards):
 | `--no-advertised-uuid` | off | Advertise flags + name only |
 | `--shiny-holds` | variant | Holds in a state vector (st1 311, st4 401, st2 476, st5 611, st0 249) |
 | `--shiny-length` | `lenient` | Wrong vector length: `lenient` applies what fits and warns, `strict` rejects it |
-| `--shiny-codes` | `reject` | Digits other than 0/2/4/6/8: `reject` leaves the hold off, `accept` shows it as unknown |
+| `--shiny-scheme` | `official` | State-vector codes: `official` 0 off, 1 start, 2 hand, 3 foot, 4 top (the official app 1.1.7); `legacy` 0 off, 2 start, 4 hand, 6 foot, 8 top (older reading, sent by CruxCoach 0.2.5). Logged at startup; `*<r><id>.` uses 1–4 in both |
+| `--shiny-codes` | `reject` | Digits the scheme does not know (`official` 5–9, `legacy` 1/3/5/7/9): `reject` leaves the hold off, `accept` shows it as unknown |
 | `--shiny-mtu` | – | ATT MTU of the simulated controller; longer writes are dropped (pair with `ExchangeMTU`, see below) |
 | `--shiny-delay` | `0` | Processing delay per write in ms (blocks the BLE loop, delays the write response) |
 | `--shiny-on-disconnect` | `keep` | LEDs when the last central leaves: `keep` or `clear` |
@@ -489,12 +494,33 @@ MTU − 5 bytes:
 | Message | Meaning | Simulator |
 |---------|---------|-----------|
 | `-` | Clear the wall (no dot) | applied |
-| `+<d0><d1>…<dN>.` | One digit per hold 0…hold count − 1: 0 off, 2 start, 4 hand, 6 foot, 8 top | applied |
+| `+<d0><d1>…<dN>.` | One digit per hold 0…hold count − 1: 0 off, 1 start, 2 hand, 3 foot, 4 top | applied (`--shiny-scheme legacy`: 2 start, 4 hand, 6 foot, 8 top) |
 | `*<r><id>.` | Set one hold (the app's route editor, no `-` before): role digit 0 off, 1 start, 2 hand, 3 foot, 4 top; hold id = vector index | applied to the current wall |
 | `*@.` | Disco mode (maintenance) | logged |
 | `*a/b/….` | Game command | logged |
 | `f<n>.` | Init foot LEDs, sent once after connecting when the wall has it set | logged |
 | anything else | Unknown command; the old draft `.c0+c1+….` is reported as such | logged |
+
+**Vector codes.** The official app 1.1.7 sends 1 start, 2 hand, 3 foot,
+4 top. That was captured on 28/29 Nov 2026 with the app on a real phone
+against this simulator and matched route by route, hold by hold, against the
+routes' catalogue data. For example "Lliga Gat 7" on st1 (311 digits):
+
+```
++00000000000003000000000000000000000000300000000000000110000000030000000002002000003000300000020002000020000000000020000000000000000000002000000000000000000004040000000000000000000000000000000000000000000010001300300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000.
+```
+
+Here 1 → 53, 54, 204, 208 (start), 2 → 73, 76, 93, 97, 102, 114, 136 (hand),
+3 → 13, 38, 63, 82, 86, 209, 212 (foot) and 4 → 157, 159 (top), as in the
+catalogue (`tests/test_shinywall_scheme.py` pins it). The same run also
+confirmed `-` and the route editor's `*<r><id>.`. The earlier 2/4/6/8
+reading came from static analysis of app 1.1.4 and is what CruxCoach 0.2.5
+sends. `--shiny-scheme legacy` (Android: **Legacy codes 2/4/6/8**) decodes
+vectors that way, so you can see the route such a sender means. Under the
+default `official` scheme a 2/4/6/8 vector reads 2 as hand and 4 as top, and
+6/8 are `UNKNOWN-CODE`s (what the real firmware does with them is not
+known). The decoded wall stores roles, not digits, so colours and letters
+are the same in both schemes.
 
 The official app (from its BLE code; no wall and no firmware were available)
 writes with response, sends `-` first, waits 100 ms before each message and
@@ -528,8 +554,9 @@ the variant's grid and says so in the legend.
 The simulator resolves decoded colors back to the role via the board's
 own palette (GUI: screen color of the role, headless: role letter).
 MoonBoard role colors come from the token (start=green, hand=blue,
-finish=red, foot=cyan, …). The Shiny Wall's codes are drawn as start green,
-hand blue, foot yellow, top red (the simulator's own neutral colours).
+finish=red, foot=cyan, …). The Shiny Wall's roles are drawn as start green,
+hand blue, foot yellow, top red (the simulator's own neutral colours), by the
+decoded role whatever the code scheme.
 
 ## Data provenance
 
@@ -606,7 +633,8 @@ BlueZ negotiates the MTU itself (`/etc/bluetooth/main.conf`, `[GATT]`
 Install the `boardsimulator-android-debug` APK on a second phone (the one
 running the official app cannot also be the wall). Choose **Board: Shiny Wall**,
 the layout, type the name into **Advertised name**, optionally untick
-**Advertise service UUID** or tick **Reply OK**, then **Start BLE**. Keep the
+**Advertise service UUID** or tick **Reply OK** (or **Legacy codes 2/4/6/8**
+to read vectors like `--shiny-scheme legacy`), then **Start BLE**. Keep the
 app in front. Follow the log on a computer with
 
 ```bash
@@ -627,9 +655,12 @@ adb logcat -s BoardSimUI BoardSimWire
 5. Send a route from the app: `RX 1 B (#…, request, …): '-'`, `CLEAR`, then
    the vector in writes of MTU − 5 bytes about 50 ms apart and
    `STATE <n> codes applied — start … hand … foot … top …`. The holds light
-   in the window (index numbers on each ring). A `LENGTH` warning means the
-   wall in the app has another hold count — note it, restart with
-   `--shiny-holds`.
+   in the window (index numbers on each ring). Compare the four index lists
+   with the route's start, hand, foot and top holds in the app. The startup
+   line names the scheme (`code scheme official (0 off, 1 start, 2 hand,
+   3 foot, 4 top)`). With the default scheme the official app produces no
+   `UNKNOWN-CODE`. A `LENGTH` warning means the wall in the app has another
+   hold count: note it and restart with `--shiny-holds`.
 6. Clear / leave the route: `CLEAR`. Tapping holds in the app's route editor:
    `HOLD *<r><id>. hold <id> -> <role>` (applied on the current wall). Disco
    mode and games: `DISCO …`, `GAME …` (contents worth noting).
@@ -642,7 +673,10 @@ hold on that wall.
 
 Then run CruxCoach against the same simulator: its scanner lists
 `ShinyWall_STP_…` as a Shiny Wall; sending a route must produce the same
-`CLEAR` + `STATE` lines with the route's holds.
+`CLEAR` + `STATE` lines with the route's holds. CruxCoach 0.2.5 sends
+2/4/6/8. On the default scheme that shows as `UNKNOWN-CODE` (6, 8), with its
+starts and hands read as hands and tops. `--shiny-scheme legacy` shows the
+route it meant.
 
 ## Troubleshooting
 
