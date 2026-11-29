@@ -146,6 +146,23 @@ def build(catalog: list[dict]) -> list[dict]:
                        encode(Command.TURN_OFF_BY_USER, user_id=user),
                        encode(Command.ACTIVATE_WALL, diodes=ids[:2], **kw)[:9], None,
                        encode(Command.REQUEST_USER_ROUTE_LIST)]
+            # eWalls 2.6.5: single-mode play with hold types, the seconds flag,
+            # 0x46, 92-diode hold-type chunks, a foreign paint and turn-offs.
+            play = dict(kw, color="#00ffff", duration=1860, enable_animation=1,
+                        seconds=True)
+            writes += [encode(Command.BOARD_SWIPE, diodes=ids[:12], **play),
+                       encode(Command.SET_START_HOLDS, color="#00ff00", diodes=ids[:2]),
+                       encode(Command.SET_STEP_HOLDS, color="#0000ff", diodes=ids[5:7]),
+                       encode(Command.SET_FINISH_HOLDS, color="#ff0000", diodes=ids[11:12]),
+                       encode(Command.ACTIVATE_WALL, diodes=[ids[0], ids[30]],
+                              **dict(kw, route_id=other, user_id=other, color="#123456")),
+                       encode(Command.CHANGE_ROUTE_COLOR, route_id=route,
+                              color="#ff00ff", duration=600)]
+            writes += encode_chunks(Command.SET_START_HOLDS, color="#00ff00",
+                                    diodes=ids[40:140])
+            writes += [encode(Command.BOARD_SWIPE, diodes=ids[:12], **dict(play, color="#000000")),
+                       encode(Command.TURN_OFF_BY_ROUTE, route_id=other),
+                       encode(Command.REQUEST_USER_ROUTE_LIST)]
             for cmd in Command:
                 writes.append(encode(cmd, wire=WireVersion.EWALLS_1_44,
                                      route_id="legacy", user_id="user", color="#00ff00", diodes=ids[:3]))

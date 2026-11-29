@@ -320,7 +320,7 @@ class MoonSession(Session):
 
 
 class QuantumSession(Session):
-    """Quantum Board compatibility session for the eWalls 2.0.14 contract.
+    """Quantum Board compatibility session for the eWalls 2.0.14/2.6.5 contract.
 
     Valid commands update rendered LEDs and return parser-compatible fff1/fff4
     state. Exact physical-controller response behaviour remains unverified.

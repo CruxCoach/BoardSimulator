@@ -14,7 +14,7 @@ registered observers; they differ only in the shape of a hold:
 
 import logging
 import threading
-from typing import Callable
+from typing import Callable, Iterable
 
 logger = logging.getLogger(__name__)
 
@@ -118,18 +118,33 @@ class MoonBoardState(_BaseBoardState):
 class QuantumBoardState(_BaseBoardState):
     """Controller-like persistent state for Quantum commands.
 
-    Active routes are isolated by route/user identity, while editor layers
-    (start/step/finish) are independent.  Reconnects reset transport parsing,
-    not this controller state.
+    Route layers are keyed by route id and stacked in paint order. The
+    hold-type layers (start 0x65, step 0x66, finish 0x67) carry no UUID on
+    the wire: one board-wide set per type, painted over the routes. Each
+    diode shows its last paint (docs/quantum-e2e.md, "Hold-type layers"):
+
+    - a new hold-type frame replaces that type's set (92-diode chunks
+      merge) and is owned by the route painted last, the one eWalls 2.6.5
+      always paints right before it;
+    - a route paint (0x41/0x44/0x48, black included) takes its diodes back;
+    - a fresh paint of the owning route, its removal (0x42, 0x43, a 0x44
+      replacing the user's route) or 0x45 clears the owned hold types;
+    - 0x46 recolours only the route layer, never the hold types.
+    Reconnects reset transport parsing, not this controller state.
     """
+
+    HOLD_TYPES = {"SET_START_HOLDS": "start", "SET_STEP_HOLDS": "step",
+                  "SET_FINISH_HOLDS": "finish"}
 
     def __init__(self, all_addresses: tuple[int, ...]) -> None:
         super().__init__()
         self._all_addresses = all_addresses
         self._routes: dict[str, dict[int, QuantumLight]] = {}
         self._route_users: dict[str, str] = {}
-        self._editor: dict[str, dict[int, QuantumLight]] = {}
+        # role -> diode -> (light, owning route id or None)
+        self._editor: dict[str, dict[int, tuple[QuantumLight, str | None]]] = {}
         self._all_on: dict[int, QuantumLight] = {}
+        self._last_route: str | None = None
 
     def update(self, holds: list) -> None:
         self._replace(dict(holds))
@@ -139,6 +154,7 @@ class QuantumBoardState(_BaseBoardState):
         self._route_users.clear()
         self._editor.clear()
         self._all_on.clear()
+        self._last_route = None
         self._replace({})
 
     def _publish(self) -> None:
@@ -146,8 +162,26 @@ class QuantumBoardState(_BaseBoardState):
         for layer in self._routes.values():
             merged.update(layer)
         for layer in self._editor.values():
-            merged.update(layer)
+            merged.update({address: light for address, (light, _owner)
+                           in layer.items()})
         self._replace(merged)
+
+    def _drop_hold_types(self, routes: set[str] = frozenset(),
+                         diodes: Iterable[int] = ()) -> None:
+        """Remove hold types owned by ``routes`` or lying on ``diodes``."""
+        painted = set(diodes)
+        for layer in self._editor.values():
+            for address in [a for a, (_light, owner) in layer.items()
+                            if owner in routes or a in painted]:
+                del layer[address]
+
+    def _remove_routes(self, routes: list[str]) -> None:
+        for route in routes:
+            self._routes.pop(route, None)
+            self._route_users.pop(route, None)
+        if self._last_route in routes:
+            self._last_route = None
+        self._drop_hold_types(set(routes))
 
     def apply(self, action) -> None:
         """Apply a :class:`protocols.quantum.QuantumAction`."""
@@ -155,30 +189,31 @@ class QuantumBoardState(_BaseBoardState):
         color = action.color
         if name in ("ACTIVATE_WALL", "ACTIVATE_WALL_LED_ID", "BOARD_SWIPE"):
             if name == "BOARD_SWIPE":
-                for route in [r for r, user in self._route_users.items()
-                              if user == action.user_id and r != action.route_id]:
-                    self._routes.pop(route, None)
-                    self._route_users.pop(route, None)
+                self._remove_routes([r for r, user in self._route_users.items()
+                                     if user == action.user_id and r != action.route_id])
             if action.replace or action.route_id not in self._routes:
+                # A fresh paint goes on top and clears its old hold types.
+                self._routes.pop(action.route_id, None)
                 self._routes[action.route_id] = {}
+                self._drop_hold_types({action.route_id})
             layer = self._routes[action.route_id]
             for address in action.diodes:
                 layer[address] = QuantumLight(*color, "route",
                                               action.route_id, action.user_id)
+            self._drop_hold_types(diodes=action.diodes)
             self._route_users[action.route_id] = action.user_id
+            self._last_route = action.route_id
         elif name == "TURN_OFF_BY_ROUTE":
-            self._routes.pop(action.route_id, None)
-            self._route_users.pop(action.route_id, None)
+            self._remove_routes([action.route_id])
         elif name == "TURN_OFF_BY_USER":
-            for route in [r for r, user in self._route_users.items()
-                          if user == action.user_id]:
-                self._routes.pop(route, None)
-                self._route_users.pop(route, None)
+            self._remove_routes([r for r, user in self._route_users.items()
+                                 if user == action.user_id])
         elif name == "TURN_OFF_ALL":
             self._routes.clear()
             self._route_users.clear()
             self._editor.clear()
             self._all_on.clear()
+            self._last_route = None
         elif name == "CHANGE_ROUTE_PARAMS":
             layer = self._routes.get(action.route_id, {})
             for address, light in list(layer.items()):
@@ -189,13 +224,18 @@ class QuantumBoardState(_BaseBoardState):
                 address: QuantumLight(*color, "all")
                 for address in self._all_addresses
             }
-        elif name.startswith("SET_"):
-            role = {"SET_START_HOLDS": "start", "SET_STEP_HOLDS": "step",
-                    "SET_FINISH_HOLDS": "finish"}[name]
+        elif name in self.HOLD_TYPES:
+            role = self.HOLD_TYPES[name]
             if action.replace or role not in self._editor:
                 self._editor[role] = {}
+            owner = self._last_route
+            owner_user = self._route_users.get(owner, "") if owner is not None else ""
+            for other, layer in self._editor.items():
+                if other != role:
+                    for address in action.diodes:
+                        layer.pop(address, None)
             self._editor[role].update({
-                address: QuantumLight(*color, role)
+                address: (QuantumLight(*color, role, owner or "", owner_user), owner)
                 for address in action.diodes
             })
         # REQUEST_USER_ROUTE_LIST is intentionally state-neutral.

@@ -228,7 +228,7 @@ def test_every_current_command_roundtrips(command: Command) -> None:
     kwargs = {}
     if command in (Command.ACTIVATE_WALL, Command.BOARD_SWIPE):
         kwargs.update(route_id=ROUTE_UUID, user_id=USER_UUID, diodes=[1, 258])
-    elif command == Command.TURN_OFF_BY_ROUTE:
+    elif command in (Command.TURN_OFF_BY_ROUTE, Command.CHANGE_ROUTE_PARAMS):
         kwargs["route_id"] = ROUTE_UUID
     elif command == Command.TURN_OFF_BY_USER:
         kwargs["user_id"] = USER_UUID
@@ -366,9 +366,7 @@ def test_ewalls_route_play_duration_is_unlimited_u16() -> None:
     assert frame[37:39] == b"\xff\xff"
 
 
-def test_removed_2014_encoder_commands_require_explicit_legacy_mode() -> None:
-    for command in (Command.CHANGE_ROUTE_PARAMS, Command.ACTIVATE_WALL_LED_ID,
-                    Command.SET_START_HOLDS, Command.SET_STEP_HOLDS,
-                    Command.SET_FINISH_HOLDS):
-        with pytest.raises(ValueError, match="not emitted"):
-            quantum_encode(command)
+def test_led_id_command_requires_explicit_legacy_mode() -> None:
+    # 2.6.5 brought 0x46 and 0x65-0x67 back; only 0x48 stays 1.44-only.
+    with pytest.raises(ValueError, match="not emitted"):
+        quantum_encode(Command.ACTIVATE_WALL_LED_ID)

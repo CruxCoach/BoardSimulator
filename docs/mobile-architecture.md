@@ -23,7 +23,7 @@ retain accurate hold dots.
 
 A `BoardSession` owns one board's state. Each controller has its own streaming
 decoder, CRC/ASCII buffers and Quantum continuation marker. Completed Aurora/Moon
-messages replace that board's displayed state. Quantum route/editor layers and
+messages replace that board's displayed state. Quantum route/hold-type layers and
 roster are shared across controllers of the same board, but never another board.
 State reads are evaluated through the WebView after earlier queued writes.
 Runtime selection changes rebuild one endpoint; monotonic run tokens reject

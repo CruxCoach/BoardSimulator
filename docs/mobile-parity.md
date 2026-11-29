@@ -10,7 +10,7 @@ mobile code and distinguishes implementation from physical validation.
 | Nine boards, all layouts/sizes | Registry, 57 configurations | Same generated registry | Same generated registry |
 | Aurora API 2/3, board-local colors | Python decoder and role resolver | Shared conformance-tested decoder/palettes | Identical shared decoder/palettes |
 | MoonBoard, five variants | ASCII, split frames, clear, aux semantics | Same tested semantics/maps | Same tested semantics/maps |
-| Quantum XL/L/M/S/Belay | Binary 2.0.14/1.44, JSON, layers, roster | Same tested semantics, reads/targeted notifications | Same tested semantics, reads/targeted notifications |
+| Quantum XL/L/M/S/Belay | Binary 2.x (eWalls 2.0.14/2.6.5: hold types 0x65–0x67, 0x46, seconds flag) and 1.44, JSON, route + hold-type layers, roster | Same tested semantics (2.6.5 traces in the conformance fixtures), reads/targeted notifications | Same tested semantics, reads/targeted notifications |
 | Shiny Wall st1/st4/st2/st5/st0 | ASCII `-` / `+<digits>.`, official 1/2/3/4 or legacy 2/4/6/8 codes, every deviation logged, ATT sniffer, MTU/delay/strict/scheme/ack flags | Same tested decoder (conformance traces), exact name, optional UUID, `OK` notify, strict length, legacy-codes switch; MTU/subscriptions in logcat | Same tested decoder and controls; Swift changes compile-checked only by CI |
 | Aurora serial identity | CLI serial | Editable 1–8 alphanumeric characters | Same control; advertising space limits remain |
 | Accurate images/coordinates | DBs, maps, calibrated Quantum transform | Byte-identical assets, exported transforms | Byte-identical assets, exported transforms |
