@@ -162,6 +162,11 @@ sudo venv/bin/python main.py --board moonboard --layout mini-2020
 # Quantum XL with the original eWalls board image and diode overlay
 sudo venv/bin/python main.py --board quantum --layout xl
 
+# …whose fff5 names a 60 s auto-off (CruxCoach then plays 1-minute routes),
+# on a clock running 10x: a played route goes out after 6 s
+sudo venv/bin/python main.py --board quantum \
+    --quantum-auto-off 60 --quantum-time-scale 10
+
 # Shiny Wall Standard (st1) as "ShinyWall_STP_0001", every write logged
 sudo venv/bin/python main.py --board shinywall --headless
 
@@ -235,6 +240,14 @@ Shiny Wall only (each aborts with an error on other boards):
 | `--shiny-ack` | off | Notify `OK` after every understood message (the official app waits for it in traverses) |
 | `--shiny-notify-uuid` | – | Extra notify-only characteristic; `--shiny-ack` then notifies there |
 | `--shiny-geometry` | `data/shinywall_geometry_v1.json` | Hold positions (`cruxcoach-shinywall-geometry-v1`); without a file, index order on the grid |
+
+Quantum only (each aborts with an error on other boards; with two Quantum
+boards both get them):
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--quantum-auto-off` | `0` | Auto-off seconds in the `fff5` identity record (bytes 39–40, u16 big-endian), where CruxCoach reads them; it plays routes for ⌈seconds/60⌉ minutes, 31 when the value is `0` (none named). `0`–`65535`. The simulator does not apply it itself: a route goes out after the duration it was sent with |
+| `--quantum-time-scale` | `1` | Runs route light times this many times faster, e.g. `30`: a 31-minute route goes out after 62 s. The log names the effective time |
 
 Aurora-specific options on the MoonBoard, Quantum or Shiny Wall abort with a
 clear error message — as does a start without a BlueZ/Bluetooth adapter
@@ -490,7 +503,19 @@ evidence and assumptions are in the guide linked below.
 Successful writes update the simulated route roster. The simulator publishes a
 parser-compatible event through `fff1` and keeps the authoritative `0x47`
 snapshot readable through `fff4`; the original app's normal route-play duration
-is `0xffff`. Multiplex mode keeps `fff4` state and `fff5` identity isolated per
+is `0xffff`.
+
+Routes run out. A `41`/`44` route with a finite duration (bytes 37–38: minutes,
+seconds with flag `0x80` — CruxCoach sends 31 minutes, or ⌈auto-off/60⌉ from
+`fff5`) leaves the roster when its time is up, logged as `Quantum route
+<uuid8> expired after <n>s (user <uuid8>)`. It goes out as `42` would remove it:
+its diodes and the hold types it carries go dark, other routes stay lit, `fff4`
+gets the new `0x47` snapshot and `fff1` the `43` user-off a removal of that
+route sends (nothing while the user still has another route). `0xffff` stays
+until removed. A fresh paint or `46` restarts the time; a chunk continuation
+does not. `--quantum-auto-off` sets the `fff5` value apps read,
+`--quantum-time-scale` speeds the clock up for tests. This is a model; no
+capture shows what firmware does when a route runs out. Multiplex mode keeps `fff4` state and `fff5` identity isolated per
 requesting device. If two Quantum instances share `fff1`, its notification is
 suppressed because BlueZ cannot address it to only one central; this prevents
 cross-board roster leaks while preserving each board's readable state. Fault
