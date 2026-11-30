@@ -18,12 +18,15 @@ the CLI and BLE layers stay untouched.
 from __future__ import annotations
 
 import logging
+import time
 
 import config
 from ble.gatt import CharacteristicSpec, GattProfile, GattUpdate, ServiceSpec
 from board_state import AuroraBoardState, MoonBoardState, QuantumBoardState
 from boards import (PROTOCOL_AURORA, PROTOCOL_MOONBOARD, PROTOCOL_QUANTUM,
                     PROTOCOL_SHINYWALL, Board)
+from protocols.quantum_timing import (Clock, ExpiryTimer, QuantumOptions,
+                                      RouteExpiry, Runner, expire_routes)
 from protocols.shinywall import ShinyWallOptions
 
 logger = logging.getLogger(__name__)
@@ -104,7 +107,8 @@ MOONBOARD_GATT_PROFILE = GattProfile(
     ),
 )
 
-def quantum_config_payload(variant, local_name: str) -> bytes:
+def quantum_config_payload(variant, local_name: str,
+                           auto_off_seconds: int = 0) -> bytes:
     """Build the 41-byte fff5 identity record parsed by eWalls 2.0.14."""
     type_byte = {"big": 0, "small": 1, "xsmall": 2, "belay": 3,
                  "medium": 4}[variant.catalog_type]
@@ -121,7 +125,9 @@ def quantum_config_payload(variant, local_name: str) -> bytes:
     payload[34] = type_byte
     payload[35:37] = variant.columns.to_bytes(2, "big")
     payload[37:39] = variant.rows.to_bytes(2, "big")
-    payload[39:41] = (0).to_bytes(2, "big")
+    # Auto-off seconds, u16 BE: CruxCoach's parseQuantumControllerMetadata
+    # reads u16(39) and plays ceil(s/60) minutes (31 for 0, none named).
+    payload[39:41] = auto_off_seconds.to_bytes(2, "big")
     return bytes(payload)
 
 
@@ -177,6 +183,13 @@ class Session:
         Not a ``connection_lost``: the board never stood without a central,
         so LED state and the other centrals' transport stay as they are.
         Sessions that keep per-central state forget the dropped one's.
+        """
+
+    def attach_runner(self, run_on_loop: Runner | None) -> None:
+        """Hand over the peripheral's ``run_on_loop`` (None detaches it).
+
+        For state that changes without a write (Quantum route expiry): the
+        task runs on the BLE loop and its GATT updates are published.
         """
 
     def create_renderer(self, headless: bool = True):
@@ -324,21 +337,30 @@ class QuantumSession(Session):
 
     Valid commands update rendered LEDs and return parser-compatible fff1/fff4
     state. Exact physical-controller response behaviour remains unverified.
+    Routes with a finite light time go out when it runs out
+    (protocols.quantum_timing); ``clock``/``timer_factory`` are for tests.
     """
 
-    def __init__(self, board: Board, variant) -> None:
+    def __init__(self, board: Board, variant,
+                 options: QuantumOptions | None = None,
+                 clock: Clock = time.monotonic, timer_factory=None) -> None:
         from protocols.quantum import QuantumProtocol
         from quantum_geometry import QuantumGeometry
 
         self.board = board
         self.variant = variant
+        self.options = (options or QuantumOptions()).validated()
         self.geometry = QuantumGeometry(variant)
         addresses = tuple(d.address16 for d in self.geometry.diodes)
         self.state = QuantumBoardState(addresses)
         self.events = []
-        self._decoder = QuantumProtocol(self.state.apply, self.events.append)
+        self.expiry = RouteExpiry(self.options.time_scale, clock)
+        self._timer = ExpiryTimer(self._expire_on_loop, clock, timer_factory)
+        self._decoder = QuantumProtocol(self.state.apply, self.events.append,
+                                        on_roster=self.expiry.track)
         self.ble_name = config.quantum_ble_name(variant.key)
-        config_value = quantum_config_payload(variant, self.ble_name)
+        config_value = quantum_config_payload(
+            variant, self.ble_name, self.options.auto_off_seconds)
         service = QUANTUM_GATT_PROFILE.services[0]
         self.gatt_profile = GattProfile(
             QUANTUM_GATT_PROFILE.description,
@@ -353,7 +375,21 @@ class QuantumSession(Session):
         self.window_title = f"Quantum Board Simulator — {variant.display_name}"
 
     def feed(self, data: bytes) -> list[GattUpdate | bytes]:
-        return self._decoder.feed(data)
+        replies = self._decoder.feed(data)
+        self._timer.schedule(self.expiry.next_deadline())
+        return replies
+
+    def attach_runner(self, run_on_loop: Runner | None) -> None:
+        self._timer.attach(run_on_loop, self.expiry.next_deadline())
+
+    def expire_due(self) -> list[GattUpdate]:
+        """Turn off the routes whose light time ran out; their GATT updates."""
+        return expire_routes(self.expiry, self._decoder, self.state)
+
+    def _expire_on_loop(self) -> list[GattUpdate]:
+        updates = self.expire_due()
+        self._timer.schedule(self.expiry.next_deadline())
+        return updates
 
     def connection_lost(self) -> None:
         """Drop partial transport data but preserve controller LED state."""
@@ -387,19 +423,24 @@ def create_session(board: Board, variant, size_id: int | None,
                    api_level: int | None, serial: str | None,
                    controller: str | None = None,
                    strict_pacing: bool = False,
-                   shiny: ShinyWallOptions | None = None) -> Session:
+                   shiny: ShinyWallOptions | None = None,
+                   quantum: QuantumOptions | None = None) -> Session:
     """Build the right session for a board's protocol family.
 
     Aurora-only options (--size, --api-level, --serial, --controller,
     --strict-pacing) raise on a MoonBoard, Quantum or Shiny Wall rather
-    than being silently ignored; Shiny Wall options (``shiny``) raise on
-    every other board. A Kilter-built controller has no serial and speaks
-    API level 2 only, so --serial or --api-level 3 raise there too.
+    than being silently ignored; Shiny Wall options (``shiny``) and Quantum
+    options (``quantum``) raise on every other board. A Kilter-built
+    controller has no serial and speaks API level 2 only, so --serial or
+    --api-level 3 raise there too.
     """
     if shiny is not None and board.protocol != PROTOCOL_SHINYWALL:
         raise ValueError(
             "Shiny Wall options (--name, --service-uuid, --no-advertised-uuid, "
             f"--shiny-*) only apply to the Shiny Wall, not {board.display_name}")
+    if quantum is not None and board.protocol != PROTOCOL_QUANTUM:
+        raise ValueError("Quantum options (--quantum-*) only apply to the "
+                         f"Quantum Board, not {board.display_name}")
     if board.protocol == PROTOCOL_AURORA:
         if size_id is None:
             size_id = variant.default_size_id
@@ -444,7 +485,7 @@ def create_session(board: Board, variant, size_id: int | None,
                 f"{', '.join(rejected)} only applies to Aurora-protocol "
                 "boards, not Quantum"
             )
-        return QuantumSession(board, variant)
+        return QuantumSession(board, variant, quantum)
     if board.protocol == PROTOCOL_SHINYWALL:
         rejected = [name for name, value in (
             ("--size", size_id), ("--api-level", api_level),

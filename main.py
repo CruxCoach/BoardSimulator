@@ -205,6 +205,20 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Hold positions (cruxcoach-shinywall-geometry-v1 JSON). "
              "Default: data/shinywall_geometry_v1.json if present, else "
              "hold index order on the grid.")
+    quantum = parser.add_argument_group(
+        "Quantum", "Only with --board quantum. A route activated with a "
+        "finite duration (0x41/0x44 bytes 37-38: minutes, or seconds with "
+        "flag 0x80) goes out when it runs out; 0xffff stays lit.")
+    quantum.add_argument(
+        "--quantum-auto-off", type=int, default=None, metavar="SECONDS",
+        help="Auto-off seconds in the fff5 identity record (bytes 39-40, "
+             "u16 big-endian), which CruxCoach reads and plays routes for "
+             "ceil(SECONDS/60) minutes; e.g. 60 = 1-minute routes. "
+             "Default: 0, none named (CruxCoach plays 31 minutes).")
+    quantum.add_argument(
+        "--quantum-time-scale", type=float, default=None, metavar="FACTOR",
+        help="Run route light times FACTOR times faster, e.g. 30 puts a "
+             "31-minute route out after 62 s (default: 1).")
     parser.add_argument(
         "--att-log", action=argparse.BooleanOptionalAction, default=None,
         help="Log every ATT PDU and link event from the HCI monitor channel "
@@ -327,6 +341,23 @@ def _shiny_options(args):
     return options, ["--" + flag.replace("_", "-") for flag in given]
 
 
+def _quantum_options(args):
+    """``(QuantumOptions | None, [given flags])``, like ``_shiny_options``.
+
+    Every Quantum board of the run gets the same options.
+    """
+    from protocols.quantum_timing import QuantumOptions
+
+    given = [(flag, key) for flag, key in (
+        ("quantum_auto_off", "auto_off_seconds"),
+        ("quantum_time_scale", "time_scale"))
+        if getattr(args, flag, None) is not None]
+    if not given:
+        return None, []
+    options = QuantumOptions(**{key: getattr(args, flag) for flag, key in given})
+    return options.validated(), ["--" + f.replace("_", "-") for f, _ in given]
+
+
 def _slot_shiny(shiny, slot: int, first_is_shiny: bool = True):
     """Options for a virtual-board slot.
 
@@ -349,13 +380,14 @@ def _is_shiny(sel) -> bool:
 
 
 def _build_session(sel, api_level, serial, controller=None,
-                   strict_pacing=False, shiny=None):
+                   strict_pacing=False, shiny=None, quantum=None):
     """Resolve a :class:`Selection` into ``(board, variant, session)``.
 
     ``api_level``/``serial``/``controller``/``strict_pacing`` are
-    Aurora-only knobs and ``shiny`` the Shiny Wall's; each is dropped for
-    a board of another family (``create_session`` rejects them there), so
-    a board switch in the GUI never trips the option guard.
+    Aurora-only knobs, ``shiny`` the Shiny Wall's and ``quantum`` the
+    Quantum Board's; each is dropped for a board of another family
+    (``create_session`` rejects them there), so a board switch in the GUI
+    never trips the option guard.
     """
     from protocols.session import create_session
 
@@ -369,6 +401,7 @@ def _build_session(sel, api_level, serial, controller=None,
         controller if aurora else None,
         strict_pacing if aurora else False,
         shiny if board.protocol == PROTOCOL_SHINYWALL else None,
+        quantum if board.protocol == PROTOCOL_QUANTUM else None,
     )
     return board, variant, session
 
@@ -389,6 +422,13 @@ def _next_serial(serial: str) -> str:
         prefix, digits = match.groups()
         return prefix + str(int(digits) + 1).zfill(len(digits))
     return serial[:11] + "2"
+
+
+def _attach_runners(sessions: list, mux) -> None:
+    """Bind each session to its slot of a two-board peripheral."""
+    for slot, session in enumerate(sessions):
+        session.attach_runner(
+            lambda task, slot=slot: mux.run_on_loop(task, slot))
 
 
 def _run_headless(session, connection_mode: str = SINGLE,
@@ -431,6 +471,7 @@ def _run_headless(session, connection_mode: str = SINGLE,
         readvertise_delay_s=readvertise_delay_s,
         att_log=_att_log_wanted(att_log, [session]),
     )
+    session.attach_runner(ble.run_on_loop)
     signal.signal(signal.SIGINT, lambda *_: shutdown())
     try:
         ble.start()
@@ -484,6 +525,7 @@ def _run_headless_multi(sessions: list, connection_mode: str = SINGLE,
         connection_mode=connection_mode, adapter=adapter,
         readvertise_delay_s=readvertise_delay_s,
         att_log=_att_log_wanted(att_log, sessions))
+    _attach_runners(sessions, ble)
     signal.signal(signal.SIGINT, lambda *_: shutdown())
     try:
         ble.start()
@@ -501,7 +543,7 @@ def _run_gui(selection, second_selection, api_level, serial, second_serial,
              strict_pacing: bool = False,
              readvertise_delay_s: float = 0.0, shiny=None,
              att_log: bool | None = None,
-             connection_auto: bool = False) -> int:
+             connection_auto: bool = False, quantum=None) -> int:
     """GUI mode: ONE persistent Tk root; a board-bar pick tears down the
     current panel + BLE peripheral and rebuilds them for the new board.
 
@@ -549,7 +591,7 @@ def _run_gui(selection, second_selection, api_level, serial, second_serial,
         "ble": None, "fatal": False, "mode": connection_mode,
         "mode_auto": connection_auto,
         "count": instance_count,
-        "selections": [selection, second_selection],
+        "selections": [selection, second_selection], "sessions": [],
     }
 
     def teardown() -> None:
@@ -558,6 +600,9 @@ def _run_gui(selection, second_selection, api_level, serial, second_serial,
         if state["ble"] is not None:
             state["ble"].stop()
             state["ble"] = None
+        for session in state["sessions"]:
+            session.attach_runner(None)  # cancels a pending route expiry
+        state["sessions"] = []
         for child in root.winfo_children():
             child.destroy()
 
@@ -606,7 +651,8 @@ def _run_gui(selection, second_selection, api_level, serial, second_serial,
         resolved = [
             _build_session(state["selections"][slot], api_level, serials[slot],
                            controller, strict_pacing,
-                           _slot_shiny(shiny, slot, _is_shiny(state["selections"][0])))
+                           _slot_shiny(shiny, slot, _is_shiny(state["selections"][0])),
+                           quantum)
             for slot in range(count)
         ]
         sessions = [item[2] for item in resolved]
@@ -661,6 +707,7 @@ def _run_gui(selection, second_selection, api_level, serial, second_serial,
                 on_fatal=fatal, connection_mode=state["mode"],
                 on_central_dropped=session.central_dropped, adapter=adapter,
                 readvertise_delay_s=readvertise_delay_s, att_log=sniff)
+            session.attach_runner(ble.run_on_loop)
         else:
             virtual_boards = [
                 VirtualBoard(
@@ -677,7 +724,9 @@ def _run_gui(selection, second_selection, api_level, serial, second_serial,
                 virtual_boards, on_fatal=fatal,
                 connection_mode=state["mode"], adapter=adapter,
                 readvertise_delay_s=readvertise_delay_s, att_log=sniff)
+            _attach_runners(sessions, ble)
         state["ble"] = ble
+        state["sessions"] = sessions
         ble.start()
 
     root.protocol("WM_DELETE_WINDOW", close)
@@ -723,14 +772,21 @@ def main() -> int:
                      else args.second_serial or _next_serial(first_serial))
     try:
         shiny, shiny_flags = _shiny_options(args)
+        quantum, quantum_flags = _quantum_options(args)
         board, variant, session = _build_session(
             sel, args.api_level, args.serial, args.controller,
-            args.strict_pacing, shiny)
+            args.strict_pacing, shiny, quantum)
         second_board, second_variant, second_session = _build_session(
             second_sel, args.api_level, second_serial, args.controller,
-            args.strict_pacing, _slot_shiny(shiny, 1, _is_shiny(sel)))
+            args.strict_pacing, _slot_shiny(shiny, 1, _is_shiny(sel)), quantum)
     except (ValueError, OSError) as exc:
         logger.error("%s", exc)
+        return 2
+    if quantum_flags and PROTOCOL_QUANTUM not in (
+            board.protocol,
+            second_board.protocol if args.instances == 2 else None):
+        logger.error("%s only applies to the Quantum Board, not %s",
+                     "/".join(quantum_flags), board.display_name)
         return 2
     if shiny_flags and PROTOCOL_SHINYWALL not in (
             board.protocol,
@@ -770,6 +826,15 @@ def main() -> int:
                     session.options.service_uuid,
                     "advertised" if session.options.advertise_uuid
                     else "not advertised", config.SHINYWALL_WRITE_UUID)
+    quantum_sessions = [s for s in (session, second_session)[:args.instances]
+                        if s.board.protocol == PROTOCOL_QUANTUM]
+    if quantum_sessions:
+        timing = quantum_sessions[0].options
+        logger.info("Quantum fff5 auto-off: %d s (%s); route time scale %g",
+                    timing.auto_off_seconds,
+                    f"CruxCoach plays {-(-timing.auto_off_seconds // 60)} min"
+                    if timing.auto_off_seconds else "none named, CruxCoach "
+                    "plays 31 min", timing.time_scale)
     logger.info("Mode: %s", "headless" if headless else "GUI")
     logger.info("Adapter: %s", args.adapter)
     logger.info("Virtual boards: %d", args.instances)
@@ -801,7 +866,7 @@ def main() -> int:
             connection_mode, args.instances, args.adapter, args.window_height,
             args.fullscreen, args.controller, args.strict_pacing,
             args.readvertise_delay, shiny, args.att_log,
-            connection_auto=args.connections == AUTO)
+            connection_auto=args.connections == AUTO, quantum=quantum)
     finally:
         logger.info("Goodbye")
 

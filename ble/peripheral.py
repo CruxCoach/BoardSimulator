@@ -349,13 +349,36 @@ class BLEPeripheral:
 
     def _handle_gatt_write(self, data: bytes, device: str | None = None) -> None:
         """Pass a GATT write through to the session decoder."""
-        replies = self._on_data(data)
+        self._publish_replies(self._on_data(data))
+
+    def _publish_replies(self, replies) -> None:
         if self._app is None or not replies:
             return
         if isinstance(replies, (bytes, bytearray)):
             replies = [bytes(replies)]
         for reply in replies:
             self._app.publish(reply)
+
+    def run_on_loop(self, task: Callable[[], list[GattUpdate | bytes] | None]) -> bool:
+        """Run ``task`` on the BLE loop and publish its replies like a write's.
+
+        Thread-safe, for state that changes without a write (a Quantum route
+        running out). False, and the task is dropped, unless serving.
+        """
+        loop = self._loop
+        if not self._running or loop is None or loop.is_closed():
+            return False
+        try:
+            loop.call_soon_threadsafe(self._run_task, task)
+        except RuntimeError:  # the loop closed in between
+            return False
+        return True
+
+    def _run_task(self, task) -> None:
+        try:
+            self._publish_replies(task())
+        except Exception:
+            logger.exception("[%s] Board task failed", self._adapter)
 
     def _owns_device_path(self, path: str) -> bool:
         """Whether this D-Bus path is a central on THIS peripheral's adapter.

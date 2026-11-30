@@ -11,6 +11,7 @@ mobile code and distinguishes implementation from physical validation.
 | Aurora API 2/3, board-local colors | Python decoder and role resolver | Shared conformance-tested decoder/palettes | Identical shared decoder/palettes |
 | MoonBoard, five variants | ASCII, split frames, clear, aux semantics | Same tested semantics/maps | Same tested semantics/maps |
 | Quantum XL/L/M/S/Belay | Binary 2.x (eWalls 2.0.14/2.6.5: hold types 0x65–0x67, 0x46, seconds flag) and 1.44, JSON, route + hold-type layers, roster | Same tested semantics (2.6.5 traces in the conformance fixtures), reads/targeted notifications | Same tested semantics, reads/targeted notifications |
+| Quantum route expiry, `fff5` auto-off (`--quantum-auto-off`, `--quantum-time-scale`) | A finite-duration route leaves roster and board when its time is up; `fff1`/`fff4` updated; auto-off in `fff5` bytes 39–40 | **Not implemented**: routes stay lit until removed; `fff5` auto-off is always 0 | **Not implemented**, same as Android |
 | Shiny Wall st1/st4/st2/st5/st0 | ASCII `-` / `+<digits>.`, official 1/2/3/4 or legacy 2/4/6/8 codes, every deviation logged, ATT sniffer, MTU/delay/strict/scheme/ack flags | Same tested decoder (conformance traces), exact name, optional UUID, `OK` notify, strict length, legacy-codes switch; MTU/subscriptions in logcat | Same tested decoder and controls; Swift changes compile-checked only by CI |
 | Aurora serial identity | CLI serial | Editable 1–8 alphanumeric characters | Same control; advertising space limits remain |
 | Accurate images/coordinates | DBs, maps, calibrated Quantum transform | Byte-identical assets, exported transforms | Byte-identical assets, exported transforms |
@@ -105,6 +106,23 @@ What would be needed:
   no connection or disconnection callback (see above). A peripheral app can
   only stop answering or stop advertising. Takeover cannot be built on the
   public API; the closest substitute is Multi-connect.
+
+## Quantum route expiry is Linux-only
+
+On Linux a Quantum route activated with a finite duration goes out when its
+time is up (docs/quantum-e2e.md, "Route expiry"), and `--quantum-auto-off`
+writes the auto-off seconds CruxCoach reads from `fff5`. The shared
+`mobile/shared/quantum.js` mirrors the roster (`track`), so the bookkeeping
+itself would be small, but the apps cannot deliver its result: a reply reaches
+the central only as the return value of `receive()`, which the native layer
+calls for a write. An expiry happens without a write, so it needs a JS timer
+plus a new bridge message from `mobile/shared/app.js` to the native side
+(`MainActivity.java`/`Peripheral.java`, `App.swift`/`Peripheral.swift`) that
+updates `fff4` and notifies `fff1` on its own, and a way to tell which
+endpoint and centrals it belongs to. That native path could not be tried on a
+device (no device access), so it is not built. On the phone a route stays lit
+until it is removed, and `fff5` names no auto-off (CruxCoach plays 31 minutes).
+Test expiry against the Linux simulator.
 
 ## Implemented disjoint-service experiment
 

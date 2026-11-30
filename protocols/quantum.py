@@ -15,7 +15,8 @@ import math
 import struct
 from dataclasses import dataclass, replace as replace_fields
 from enum import Enum, IntEnum
-from typing import Callable, Iterable
+from types import MappingProxyType
+from typing import Callable, Iterable, Mapping
 
 from ble.gatt import GattUpdate
 
@@ -285,7 +286,11 @@ def encode_broadcast(action: QuantumAction,
 
 
 class QuantumProtocol:
-    """Streaming auto-detecting decoder with diagnostic events/replies."""
+    """Streaming auto-detecting decoder with diagnostic events/replies.
+
+    ``on_roster(action, players)`` follows every roster change (2.x wire,
+    stateful policy) right after it; route expiry hangs off it.
+    """
 
     MAX_BUFFER = 4096
 
@@ -293,9 +298,12 @@ class QuantumProtocol:
                  on_event: Callable[[ProtocolEvent], None] | None = None,
                  reject_commands: set[Command] | None = None,
                  reject_code: int = 4,
-                 response_policy: ResponsePolicy = ResponsePolicy.STATEFUL) -> None:
+                 response_policy: ResponsePolicy = ResponsePolicy.STATEFUL,
+                 on_roster: Callable[[QuantumAction, Mapping[str, QuantumAction]],
+                                     None] | None = None) -> None:
         self.on_action = on_action
         self.on_event = on_event
+        self.on_roster = on_roster
         self.reject_commands = reject_commands or set()
         if reject_code not in EXCEPTION_CODES:
             raise ValueError("unknown reject_code")
@@ -305,6 +313,15 @@ class QuantumProtocol:
         self._json_buffer = ""
         self._continuation: tuple[Command, str, str, WireVersion] | None = None
         self._players: dict[str, QuantumAction] = {}
+
+    @property
+    def players(self) -> Mapping[str, QuantumAction]:
+        """The route roster (route id -> latest action), read-only."""
+        return MappingProxyType(self._players)
+
+    def remove_player(self, route_id: str) -> QuantumAction | None:
+        """Drop one roster entry without a write (route expiry)."""
+        return self._players.pop(route_id, None)
 
     def reset_transport(self) -> None:
         self._buffer.clear()
@@ -378,6 +395,8 @@ class QuantumProtocol:
             if (wire is WireVersion.CURRENT and
                     self.response_policy is ResponsePolicy.STATEFUL):
                 self._track_players(action)
+                if self.on_roster is not None:
+                    self.on_roster(action, self.players)
                 # 0x42/0x46/0x65-0x67: fff1 stays silent, fff4 is refreshed.
                 notification = encode_broadcast(action, self._players.values())
                 snapshot = encode_broadcast(

@@ -37,6 +37,7 @@ Fitness=`xsmall`, Belay=`belay`.
 venv/bin/python -m pytest \
   tests/test_quantum_protocol.py \
   tests/test_quantum_ewalls265.py \
+  tests/test_quantum_expiry.py \
   tests/test_quantum_geometry.py \
   tests/test_session.py \
   tests/test_multi_board.py -q
@@ -49,7 +50,8 @@ reconnect during a partial frame and isolation between sessions. The eWalls
 2.6.5 tests pin the captured frames byte for byte (see "Evidence boundary"),
 the hold-type layers, the seconds flag, 0x46 and the CRC-order choice. Separate
 regressions pin 1.44's CRC little-endian, its 120-diode hold-type chunks, 0x48
-and legacy JSON.
+and legacy JSON. The expiry tests (see "Route expiry") run on an injected clock
+and timer, without sleeping.
 
 By default successful writes update the rendered LEDs and the simulated route
 roster. The protocol returns a parser-compatible `fff1` event and an
@@ -125,7 +127,7 @@ marks the conservative reading where it does not:
 | Each diode shows its last paint: a route paint (`41`/`44`/`48`, any player, any colour) takes its diodes back from the hold types. | code: the solid repaint relies on it |
 | Hence `44` in `#000000`, eWalls' turn-off, clears the hold types on that route. | code + rule above |
 | `45` clears everything. | code (turn off all) |
-| Hold types belong to the route painted last before them; a fresh paint of that route (not a chunk continuation), `42`, `43` or the user's next route in `44` clears them. | assumption, following `holdTypesRouteId`: 2.6.5 repaints only the route its hold types are on, so it treats them as gone with that route |
+| Hold types belong to the route painted last before them; a fresh paint of that route (not a chunk continuation), `42`, `43`, the user's next route in `44` or the route's light time running out clears them. | assumption, following `holdTypesRouteId`: 2.6.5 repaints only the route its hold types are on, so it treats them as gone with that route |
 | Another player's route leaves them alone, except on diodes it paints. | code: 2.6.5 repaints its own route when another user appears and has no command that clears them |
 | `46` recolours only the route layer; the roster reports the new colour and duration. | assumption |
 | Without a route on the board (setter use), hold types stay until `45`, a paint over them or the next set of that type. | assumption |
@@ -137,6 +139,69 @@ view shows the other user, it repaints its route solid with `41` (only when
 its colour is the single-mode colour; otherwise it logs "keeps own colour" and
 sends nothing). Until then the green/red holds stay lit, and the simulator
 keeps them, except on diodes the other route paints.
+
+## Route expiry
+
+A `41`/`44` route carries its light time as u16 big-endian in bytes 37–38:
+seconds when flag `0x80` of byte 39 is set (2.6.5 sends
+`clamp(round(min·60), 1, 65534)` with it), minutes otherwise (CruxCoach sends
+whole minutes without the flag). The simulator turns a roster entry off when
+that time is up (`protocols/quantum_timing.py`):
+
+| Case | Simulator |
+|---|---|
+| Duration `0xffff` (eWalls 2.0.14's normal play, CruxCoach's `activate` default) | Stays lit until removed |
+| Duration `0` (sent by neither app) | Stays lit (assumption) |
+| Fresh paint `41`/`44` of the route | Starts the time again |
+| Chunk continuation (after a full 92-diode frame) | Keeps the first chunk's time |
+| `46` | Starts again with its duration, in seconds (assumption) |
+| `42`, `43`, `45`, the user's next route in `44` | Forgets the time with the route |
+| `47` request, hold types `65`–`67` | Leave the time alone |
+| 1.44 frames and JSON | Never expire (no roster) |
+
+When the time is up the route goes out as `42` removes it: its diodes go dark
+with the hold types it carries (see "Hold-type layers"), other routes stay lit,
+the roster drops it and `fff4` gets the new `0x47` snapshot. `fff1` gets what a
+removal of that route sends today: the `43` user-off `01 43 <user> 00 00 00`
+(CruxCoach removes its route with `43` and the simulator answers that way) when
+it was the user's last route; while the user still has another route (possible
+with `41`), `fff1` stays silent as after `42`, because a user-off would report
+those routes off too. The log line is
+`Quantum route <uuid8> expired after <n>s (user <uuid8>)`; every timed
+activation logs `Quantum route <uuid8> expires in <n>s (…)`. The expiry runs on
+the BLE event loop like a write, so it never races one. With two Quantum
+boards each expires on its own; their shared `fff1` stays suppressed as for
+writes. The mobile apps have no expiry (docs/mobile-parity.md).
+
+**Testing against CruxCoach.** CruxCoach reads the controller's auto-off
+seconds from `fff5` bytes 39–40 (`parseQuantumControllerMetadata`,
+`autoOffSeconds = u16(39)`) and plays a route as one `44` for
+`ceil(autoOff/60)` minutes, 31 when the value is 0. The simulator writes 0
+there unless told otherwise:
+
+```bash
+# CruxCoach plays 1-minute routes; they go out after 60 s
+sudo venv/bin/python main.py --board quantum --layout xl --quantum-auto-off 60
+
+# Keep CruxCoach's 31 minutes, run the clock 30x: out after ~62 s
+sudo venv/bin/python main.py --board quantum --layout xl --quantum-time-scale 30
+
+# Both: a 1-minute route goes out after 6 s
+sudo venv/bin/python main.py --board quantum --quantum-auto-off 60 \
+    --quantum-time-scale 10
+```
+
+Connect CruxCoach, play a route and watch the log for the `expires in` and
+`expired after` lines; CruxCoach should see the `43` on `fff1` or, at the
+latest, the shorter roster on its next periodic `fff4` refresh. The time scale
+only shortens the simulator's clock; `fff5` and the durations on the wire stay
+as sent. eWalls 2.0.14 plays with `0xffff` (statically recovered), so its
+routes stay lit; a 2.6.5 route expires when the app sends it a time in seconds
+(flag `0x80`).
+
+The roster's u16 per player echoes the duration as sent, not the time left
+(CruxCoach names that field `remainingSeconds`); whether firmware counts it
+down is unknown, so it is left unchanged.
 
 ## Evidence boundary
 
@@ -173,7 +238,9 @@ The implemented compatibility contract is limited to facts recovered from
 eWalls 2.0.14 and 2.6.5: command encodings, the `0xffff` normal-play duration
 and 2.6.5's seconds flag, the `fff1` broadcast parser, the readable
 `fff4`/`fff5` roles and the frames captured above. The hold-type rules marked
-"assumption" and the silent `fff1` after hold types are simulator choices.
+"assumption", the silent `fff1` after hold types and everything about route
+expiry (when, what goes out, which `fff1` event) are simulator choices; the
+`fff5` auto-off offset comes from CruxCoach's parser, not from a capture.
 Modbus exceptions are deterministic simulator fault injection, not a
 firmware-behaviour claim.
 

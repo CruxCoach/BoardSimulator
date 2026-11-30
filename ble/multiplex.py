@@ -231,13 +231,36 @@ class MultiplexedBLEPeripheral:
         if slot is None:
             logger.warning("Dropping GATT write without an advertising-set assignment")
             return
-        replies = self._boards[slot].on_data(data)
+        self._publish_replies(slot, self._boards[slot].on_data(data))
+
+    def _publish_replies(self, slot: int, replies) -> None:
         if self._app is None or not replies:
             return
         if isinstance(replies, (bytes, bytearray)):
             replies = [bytes(replies)]
         for reply in replies:
             self._publish_reply(slot, reply)
+
+    def run_on_loop(self, task: Callable[[], list[GattUpdate | bytes] | None],
+                    slot: int = 0) -> bool:
+        """Run ``task`` on the BLE loop; publish its replies on ``slot``'s board.
+
+        Thread-safe, like ``BLEPeripheral.run_on_loop``. False unless serving.
+        """
+        loop = self._loop
+        if not self._running or loop is None or loop.is_closed():
+            return False
+
+        def run() -> None:
+            try:
+                self._publish_replies(slot, task())
+            except Exception:
+                logger.exception("Board task for slot %d failed", slot + 1)
+        try:
+            loop.call_soon_threadsafe(run)
+        except RuntimeError:  # the loop closed in between
+            return False
+        return True
 
     def _publish_reply(self, slot: int,
                        reply: GattUpdate | bytes | bytearray) -> None:

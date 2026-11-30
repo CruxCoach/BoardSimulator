@@ -128,7 +128,8 @@ class QuantumBoardState(_BaseBoardState):
       always paints right before it;
     - a route paint (0x41/0x44/0x48, black included) takes its diodes back;
     - a fresh paint of the owning route, its removal (0x42, 0x43, a 0x44
-      replacing the user's route) or 0x45 clears the owned hold types;
+      replacing the user's route, its light time running out) or 0x45
+      clears the owned hold types;
     - 0x46 recolours only the route layer, never the hold types.
     Reconnects reset transport parsing, not this controller state.
     """
@@ -182,6 +183,12 @@ class QuantumBoardState(_BaseBoardState):
         if self._last_route in routes:
             self._last_route = None
         self._drop_hold_types(set(routes))
+
+    def expire_route(self, route_id: str) -> None:
+        """A route's light time ran out: it goes out as 0x42 removes it,
+        with the hold types it owns; other routes stay lit."""
+        self._remove_routes([route_id])
+        self._publish()
 
     def apply(self, action) -> None:
         """Apply a :class:`protocols.quantum.QuantumAction`."""
