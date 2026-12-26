@@ -48,7 +48,8 @@ BoardSimulator/
 │   ├── peripheral.py     # BlueZ D-Bus peripheral + preflight_check()
 │   ├── connection_mode.py # single/multi/takeover/auto rules (pure)
 │   ├── gatt.py           # GattProfile spec -> D-Bus GATT objects
-│   └── advertising.py    # Extended-Advertising HCI helpers
+│   ├── advertising.py    # Extended-Advertising HCI helpers
+│   └── legacy_advertising.py # same packets, 4.x commands (Raspberry Pi)
 ├── render/               # aurora_gui/aurora_headless/moon_gui/moon_headless
 │                         # + switching.py (BoardBar dropdown widget)
 ├── data/<brand>.sqlite3  # Trimmed official board DBs (geometry tables only)

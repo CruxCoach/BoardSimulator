@@ -30,6 +30,7 @@ from ble.connection_mode import (MULTI, SINGLE, CentralOrder, describe,
                                  validate_mode)
 from ble.gatt import GattProfile, GattUpdate, build_application, merge_profiles
 from ble.hci_monitor import AdvertisingConnection, Disconnection, HciMonitor
+from ble.legacy_advertising import needs_legacy_advertising
 from ble.peripheral import (BLUEZ_SERVICE, GATT_MANAGER_IFACE, device_address,
                             disconnect_device, readvertise_delay)
 
@@ -479,6 +480,11 @@ class MultiplexedBLEPeripheral:
             BLUEZ_SERVICE, self._adapter_path, introspection)
         props = adapter.get_interface("org.freedesktop.DBus.Properties")
         await props.call_set("org.bluez.Adapter1", "Powered", Variant("b", True))
+        if needs_legacy_advertising(self._adapter):
+            raise RuntimeError(
+                f"{self._adapter} has no Extended Advertising (e.g. a Raspberry "
+                "Pi's built-in Bluetooth), so it can only be one board; use a "
+                "second adapter and one process per board (--adapter hci1)")
         pairable_before = await props.call_get("org.bluez.Adapter1", "Pairable")
         discoverable_before = await props.call_get(
             "org.bluez.Adapter1", "Discoverable")
