@@ -48,6 +48,9 @@ from ble.connection_mode import (MULTI, SINGLE, CentralOrder, describe,
                                  keeps_advertising, takeover_victims,
                                  validate_mode)
 from ble.gatt import GattProfile, GattUpdate, build_application
+from ble.legacy_advertising import (disable_legacy_adv,
+                                    needs_legacy_advertising,
+                                    set_legacy_adv_data)
 
 logger = logging.getLogger(__name__)
 
@@ -264,6 +267,9 @@ class BLEPeripheral:
         self._readvertise_delay_s = readvertise_delay_s
         # Set once _serve() knows them, so a runtime mode change can act.
         self._adv_context: tuple | None = None
+        # Set once the adapter is powered: a Raspberry Pi's built-in
+        # controller takes the Bluetooth 4.x advertising commands only.
+        self._legacy_adv = False
         # --att-log: sniff the HCI monitor channel and log every ATT PDU.
         self._att_log = att_log
         self._addresses: set[str] = set()
@@ -345,7 +351,7 @@ class BLEPeripheral:
             async with self._adv_lock:
                 logger.info("[%s] Going quiet — exclusive mode with a client "
                             "connected", self._adapter)
-                disable_extended_adv(self._adapter)
+                self._stop_advertising()
 
     def _handle_gatt_write(self, data: bytes, device: str | None = None) -> None:
         """Pass a GATT write through to the session decoder."""
@@ -559,6 +565,8 @@ class BLEPeripheral:
         except Exception as e:
             logger.warning("Could not set Adapter.Alias: %s", e)
 
+        self._legacy_adv = needs_legacy_advertising(self._adapter)
+
         # -- ATT log (before registering, so discovery is captured) -----
         att_task = await self._start_att_log()
 
@@ -591,12 +599,12 @@ class BLEPeripheral:
         # Step 2: Wait for BlueZ to finish programming the controller
         await asyncio.sleep(1.0)
 
-        # Step 3: Overwrite handle 0x00's advertising data via Extended
+        # Step 3: Overwrite handle 0x00's advertising data via (Extended)
         # Advertising HCI commands so the advertised service UUID is the
         # family's discovery UUID (Aurora: the 4488B571 discovery service;
         # MoonBoard: the Nordic UART Service itself).
         uuid = self._profile.advertised_uuid
-        if set_extended_adv_data(uuid, board_name, self._adapter):
+        if self._program_advertising(uuid, board_name):
             logger.info("[%s] %s", self._adapter,
                         "Service UUID injected into advertising data!" if uuid
                         else "Advertising data set (no service UUID)")
@@ -767,7 +775,7 @@ class BLEPeripheral:
             # Stop the advertising set we programmed ourselves. Clearing
             # Discoverable alone leaves the HCI set enabled, so the old
             # board name kept being advertised after teardown.
-            disable_extended_adv(self._adapter)
+            self._stop_advertising()
         except Exception as exc:
             logger.debug("disabling advertising failed: %s", exc)
         try:
@@ -783,6 +791,16 @@ class BLEPeripheral:
             logger.info("D-Bus connection closed")
         except Exception as exc:
             logger.debug("bus disconnect failed: %s", exc)
+
+    def _program_advertising(self, uuid: str | None, name: str) -> bool:
+        """Advertise with the commands this controller understands."""
+        program = (set_legacy_adv_data if self._legacy_adv
+                   else set_extended_adv_data)
+        return program(uuid, name, self._adapter)
+
+    def _stop_advertising(self) -> bool:
+        stop = disable_legacy_adv if self._legacy_adv else disable_extended_adv
+        return stop(self._adapter)
 
     async def _restart_advertising(self, adapter_props, uuid: str, name: str,
                                    reason: str = "", delay_s: float = 0.0) -> None:
@@ -810,7 +828,7 @@ class BLEPeripheral:
             # Re-inject UUID into advertising data. On a controller that is out
             # of connection slots the enable command fails — that is a correct
             # refusal, not an error to work around.
-            if set_extended_adv_data(uuid, name, self._adapter):
+            if self._program_advertising(uuid, name):
                 logger.info("[%s] Advertising restarted with UUID",
                             self._adapter)
             else:

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# BoardSimulator — Setup for Debian/Ubuntu/Linux Mint.
+# BoardSimulator — Setup for Debian/Ubuntu/Linux Mint/Raspberry Pi OS.
 # Installs system packages, creates a venv and installs the Python deps.
 # BLE peripheral operation additionally needs BlueZ Experimental + root (see below).
 set -euo pipefail

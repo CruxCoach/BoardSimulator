@@ -27,7 +27,7 @@ as an ASCII grid on stdout.
 
 | Platform | Implementation | Build/install status | Simultaneous boards |
 |---|---|---|---|
-| Linux | Python, BlueZ, Tk or headless | Existing runtime; 776 automated tests | Existing multi-adapter / two-instance modes |
+| Linux | Python, BlueZ, Tk or headless | Existing runtime; 858 automated tests | Existing multi-adapter / two-instance modes |
 | Android 9+ | Native Java GATT server/advertiser, offline WebView | Debug APK built/linted; Android 15 install, advertising and live RX checked | Two experimental disjoint GATT endpoints; overlapping profiles pending |
 | iOS 15+ | Native Swift CoreBluetooth, offline WKWebView | Unsigned device and simulator compilation in macOS CI; signing/device tests pending | Two experimental disjoint GATT endpoints; overlapping profiles pending |
 
@@ -90,9 +90,10 @@ automatic mirroring is not configured.
 
 - **Python** 3.10+
 - **Linux** with BlueZ
-- **Bluetooth adapter** with BLE peripheral and Extended Advertising support
-  (only for live BLE; `--list` and the tests run without one). One adapter can
-  simulate one board normally or two virtual boards in multiplex mode.
+- **Bluetooth adapter** with BLE peripheral support (only for live BLE;
+  `--list` and the tests run without one). One adapter simulates one board;
+  two virtual boards on one adapter need Extended Advertising. Whether the
+  controller has it is detected at startup.
 - **System packages:**
   ```bash
   sudo apt install bluez bluetooth python3-tk
@@ -115,6 +116,21 @@ cd BoardSimulator
 `setup.sh` asks once for the sudo password (for the apt packages
 `git bluez bluetooth python3-venv python3-tk`). After that, enable BlueZ
 (see below) and everything is ready to go.
+
+### Raspberry Pi
+
+The same steps work on Raspberry Pi OS Bookworm or newer (64-bit; older
+releases lack Python 3.10). The built-in Bluetooth reportedly lacks Extended
+Advertising; the simulator then logs `Controller has no Extended Advertising`
+and uses the Bluetooth 4.x commands. Apps see the same advertisement either
+way. If the adapter is blocked, run `sudo rfkill unblock bluetooth`.
+
+One built-in adapter is one board: `--instances 2` needs an adapter with
+Extended Advertising, or a second adapter and one process per board
+(`--adapter hci1`). Without a screen, add `--headless`.
+
+Checked against an emulated controller without Extended Advertising; a run on
+a real Raspberry Pi is still pending.
 
 ### Manual (alternative)
 
@@ -396,6 +412,7 @@ ble/
   att_log.py            ATT/link log from the HCI monitor channel (--att-log)
   gatt.py               GATT profile → D-Bus objects
   advertising.py        Extended-Advertising HCI helpers
+  legacy_advertising.py Same packets with 4.x commands (Raspberry Pi)
 render/                 GUI + headless per family
 board_geometry.py       LED↔hole coordinates, edges, roles (SQLite)
 quantum_geometry.py     Quantum address/coordinate lookup
